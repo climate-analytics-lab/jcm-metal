@@ -1,0 +1,147 @@
+"""``jcm-metal``: compare the kernels with jcm and keep the lock file.
+
+``parity``
+    Run every mirror (or those named) against jcm and print the worst fields.
+    With ``--write-lock``, record the jcm code each passing mirror was compared
+    with. Exits with an error if any fails.
+``status``
+    Say which mirrors the installed jcm has left behind, and why. Reads source
+    files only, so it takes seconds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import os
+import sys
+from pathlib import Path
+
+
+def _versions() -> dict[str, str]:
+    """Return what the mirrors were compared with, for a reader of the lock."""
+    from jcm_metal.parity.check import PACKAGES
+
+    found = {}
+    for package, distribution in zip(
+            PACKAGES, ("jcm", "jax-rrtmgp", "m7-jax", "dinosaur")):
+        try:
+            found[package] = importlib.metadata.version(distribution)
+        except importlib.metadata.PackageNotFoundError:
+            found[package] = "not installed as a distribution"
+    return found
+
+
+def parity(args: argparse.Namespace) -> int:
+    """Run the parity check."""
+    from jcm_metal.parity import check, world
+
+    print("building the test world ...", flush=True)
+    built = world.build(cache_dir=args.cache)
+    reference = check.Reference(built)
+    names = args.only or sorted(reference.present)
+    unknown = set(names) - set(reference.present)
+    if unknown:
+        print(f"no such mirror here: {sorted(unknown)}; there are "
+              f"{sorted(reference.present)}")
+        return 2
+    errors: dict[str, float] = {}
+    failed = []
+    # The last round has them all in use together, as a model run does.
+    rounds = [[name] for name in names] + ([names] if not args.only else [])
+    for group in rounds:
+        label = group[0] if len(group) == 1 else "all together"
+        try:
+            fields = reference.check(group)
+        except Exception as error:  # noqa: BLE001 - report it and go on
+            if args.verbose:
+                raise
+            print(f"ERROR {label}: {type(error).__name__}: {error}", flush=True)
+            failed.append(label)
+            continue
+        worst = fields[0].error if fields else 0.0
+        good = worst <= check.TOLERANCE
+        needs = sorted(reference.with_needs(group) - set(group))
+        print(f"{'ok   ' if good else 'DIFFERS'} {label}: worst relative rms "
+              f"{worst:.1e}" + (f" (with {', '.join(needs)})" if needs else ""),
+              flush=True)
+        if good:
+            errors[label] = worst
+        else:
+            failed.append(label)
+        for field in fields[:args.fields if not good or args.verbose else 0]:
+            print("       ", field)
+    if args.write_lock:
+        if "all together" in failed:
+            print("lock not written: the mirrors do not agree in combination")
+        else:
+            _write_lock(built, errors)
+    return 1 if failed else 0
+
+
+def _write_lock(built, errors) -> None:
+    from jcm_metal.mirrors import REGISTRY
+    from jcm_metal.parity import check
+
+    references = check.references(built)
+    updates = {}
+    for name, reference in references.items():
+        if name in REGISTRY.relied_on or name in errors:
+            previous = REGISTRY.lock.entries.get(name, {})
+            updates[name] = {**previous, "reference": reference}
+            if name in errors:
+                updates[name]["error"] = float(f"{errors[name]:.1e}")
+    REGISTRY.lock.write(updates, compared_with=_versions())
+    print(f"wrote {len(updates)} entries to {REGISTRY.lock.path}")
+
+
+def status(_args: argparse.Namespace) -> int:
+    """Report which mirrors are current."""
+    import jcm_metal.parity.check  # noqa: F401 - registers what the loop relies on
+    from jcm_metal.mirrors import load_all
+
+    registry = load_all()
+    stale = 0
+    for name in sorted({c.name for c in registry.mirrors.values()}
+                       | set(registry.relied_on)):
+        changed = registry.lock.changed(name)
+        if changed:
+            stale += 1
+            print(f"CHANGED  {name}")
+            for item in changed:
+                print(f"           {item}")
+        elif changed is None:
+            stale += 1
+            print(f"UNKNOWN  {name}: never compared")
+        else:
+            print(f"current  {name}")
+    return 1 if stale else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line."""
+    if sys.platform != "darwin":
+        os.environ.setdefault("JCM_METAL_EMULATE", "1")
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    parser = argparse.ArgumentParser(
+        prog="jcm-metal", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(required=True)
+    command = commands.add_parser("parity", help="compare the kernels with jcm")
+    command.add_argument("--only", nargs="+", metavar="MIRROR")
+    command.add_argument("--fields", type=int, default=12,
+                         help="how many differing fields to print")
+    command.add_argument("--verbose", action="store_true",
+                         help="print fields of passing mirrors; raise on errors")
+    command.add_argument("--write-lock", action="store_true")
+    command.add_argument("--cache", type=Path, default=None,
+                         help="directory that keeps the spun-up test world")
+    command.set_defaults(run=parity)
+    command = commands.add_parser("status", help="list mirrors jcm has outrun")
+    command.set_defaults(run=status)
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

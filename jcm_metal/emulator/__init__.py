@@ -67,12 +67,12 @@ def _support() -> str:
                    for name in ("metal_shim.h", "threadgroup.h"))
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=1024)
 def _compile(source: str, name: str) -> Any:
     """Compile ``source`` once per content, across processes."""
     key = hashlib.sha256(
         "\0".join((source, _support(), *COMPILE)).encode()).hexdigest()[:24]
-    library = _cache_dir() / f"{name}-{key}.so"
+    library = _cache_dir() / f"{key}.so"
     if not library.exists():
         cpp = library.with_suffix(f".{os.getpid()}.cpp")
         partial = library.with_suffix(f".{os.getpid()}.tmp")
@@ -194,8 +194,7 @@ extern "C" void run(void** buffers_, uint nx_, uint ny_, uint nz_,
             if fill is None:
                 fill = np.nan if dtype == mx.float32 else 0
             arrays.append(np.full(tuple(shape), fill, _TYPES[dtype][1]))
-        library = _compile(self._translate(inputs, output_dtypes),
-                           re.sub(r"\W", "_", self.name))
+        library = _compile(self._translate(inputs, output_dtypes), self.name)
         pointers = (ctypes.c_void_p * len(arrays))(
             *(a.ctypes.data for a in arrays))
         library.run(pointers, *(ctypes.c_uint(v)

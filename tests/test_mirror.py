@@ -1,0 +1,230 @@
+"""The drift rules, on a small made-up reference package."""
+
+import importlib
+import sys
+import textwrap
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import pytest
+from flax import nnx
+
+from jcm_metal.mirror import fingerprint
+from jcm_metal.mirror.lock import Lock
+from jcm_metal.mirror.registry import Registry, TermMirror
+
+SOURCE = '''
+"""A reference package."""
+import jax
+import jax.numpy as jnp
+from flax import nnx
+
+COEFFICIENT = 2.0
+TABLE = (1.0, 2.0)
+UNUSED = 3.0
+
+def helper(x):
+    """Scale."""
+    # a comment
+    return COEFFICIENT * x
+
+def not_called(x):
+    return x - 1
+
+class Term(nnx.Module):
+    name = "term"
+
+    def __init__(self, rate=0.5):
+        self.rate = nnx.Param(jnp.asarray(rate))
+
+    def __call__(self, x):
+        def inner(y):
+            return helper(y) + TABLE[0]
+        return jax.lax.cond(True, inner, inner, x) * self.rate.get_value()
+
+class Other(nnx.Module):
+    name = "other"
+
+    def __call__(self, x):
+        return not_called(x)
+'''
+
+
+@pytest.fixture
+def package(tmp_path, monkeypatch):
+    """Return a function that (re)writes the package and imports it afresh."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    directory = tmp_path / "reference_package"
+    directory.mkdir()
+
+    def write(*replacements):
+        source = SOURCE
+        for old, new in replacements:
+            assert old in source
+            source = source.replace(old, new)
+        (directory / "__init__.py").write_text(textwrap.dedent(source))
+        sys.modules.pop("reference_package", None)
+        importlib.invalidate_caches()
+        fingerprint._definitions.cache_clear()
+        sys.dont_write_bytecode = True
+        return importlib.import_module("reference_package")
+
+    yield write
+    sys.modules.pop("reference_package", None)
+    fingerprint._definitions.cache_clear()
+
+
+def _record(module):
+    jax.clear_caches()
+    with fingerprint.watch(["reference_package"]) as names:
+        module.Term()(jnp.ones(2))
+    return fingerprint.record(names)
+
+
+def test_watch_finds_what_runs_and_the_data_it_names(package):
+    assert set(_record(package())) == {
+        "reference_package:Term.__init__", "reference_package:Term.__call__",
+        "reference_package:helper", "reference_package:COEFFICIENT",
+        "reference_package:TABLE"}
+
+
+@pytest.mark.parametrize("edit", [
+    ('"""Scale."""', '"""Say something else."""'),
+    ("# a comment", "# another comment\n\n"),
+    ("def helper(x):", "def helper(x: float) -> float:"),
+    ("return x - 1", "return x - 2"),
+    ("UNUSED = 3.0", "UNUSED = 4.0"),
+    ("COEFFICIENT * x", "(COEFFICIENT\n            * x)"),
+])
+def test_edits_that_do_not_change_the_reference(package, edit):
+    before = _record(package())
+    package(edit)
+    assert fingerprint.current(before) == before
+
+
+@pytest.mark.parametrize("edit, name", [
+    (("COEFFICIENT * x", "COEFFICIENT + x"), "helper"),
+    (("COEFFICIENT = 2.0", "COEFFICIENT = 2.5"), "COEFFICIENT"),
+    (("TABLE = (1.0,", "TABLE = (1.5,"), "TABLE"),
+    (("helper(y) + TABLE[0]", "helper(y) - TABLE[0]"), "Term.__call__"),
+    (("def helper(x)", "def renamed(x)"), "helper"),
+])
+def test_edits_that_change_the_reference(package, edit, name):
+    before = _record(package())
+    package(edit)
+    now = fingerprint.current(before)
+    assert {k for k in before if now[k] != before[k]} == {
+        f"reference_package:{name}"}
+
+
+class _Setup:
+    """A registry with mirrors of both terms, and a physics holding them."""
+
+    def __init__(self, module, path, needs=(), unsupported=None):
+        self.registry = registry = Registry(Lock(path), "TEST_STALE")
+
+        @registry.register
+        class OfTerm(TermMirror):
+            reference = "reference_package:Term"
+
+            @classmethod
+            def unsupported(cls, term):
+                return unsupported
+
+        @registry.register
+        class OfOther(TermMirror):
+            reference = "reference_package:Other"
+
+        OfOther.needs = needs
+        self.term, self.other = module.Term(), module.Other()
+        self.physics = self.make(self.term, self.other)
+
+    @staticmethod
+    def make(*terms):
+        class Physics(SimpleNamespace):
+            __hash__ = object.__hash__
+        return Physics(terms=terms)
+
+    def lock(self, module, **extra):
+        self.registry.lock.write({
+            "Term": {"reference": _record(module), **extra},
+            "Other": {"reference": fingerprint.record(
+                ["reference_package:Other.__call__"])}}, compared_with={})
+
+    def names(self, *terms):
+        physics = self.make(*terms) if terms else self.physics
+        selection = self.registry.select(physics)
+        return {m.name for m in selection.mirrors.values()}, selection.skipped
+
+
+def test_a_mirror_never_compared_is_not_used(package, tmp_path):
+    used, skipped = _Setup(package(), tmp_path / "lock.json").names()
+    assert not used and "never been compared" in skipped["Term"]
+
+
+def test_changed_reference_falls_back_and_says_what_changed(
+        package, tmp_path, monkeypatch, caplog):
+    module = package()
+    _Setup(module, tmp_path / "lock.json").lock(module)
+    module = package(("COEFFICIENT * x", "COEFFICIENT + x"))
+    setup = _Setup(module, tmp_path / "lock.json")
+    used, skipped = setup.names()
+    assert used == {"Other"}
+    assert "reference_package:helper" in skipped["Term"]
+    assert "Term runs as jcm's own code" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv("TEST_STALE", "warn")
+    assert _Setup(module, tmp_path / "lock.json").names()[0] == {"Term", "Other"}
+    assert "Term is used although" in caplog.text
+    monkeypatch.setenv("TEST_STALE", "ignore")
+    with pytest.raises(ValueError, match="TEST_STALE"):
+        _Setup(module, tmp_path / "lock.json").names()
+
+
+def test_a_mirror_goes_with_the_one_it_needs(package, tmp_path):
+    module = package()
+    setup = _Setup(module, tmp_path / "lock.json", needs=("Term",),
+                   unsupported="wrong scheme")
+    setup.lock(module)
+    used, skipped = setup.names()
+    assert not used
+    assert skipped == {"Term": "wrong scheme",
+                       "Other": "it needs Term, which is not in use"}
+
+
+def test_a_parameter_the_mirror_does_not_read_is_pinned(package, tmp_path):
+    module = package()
+    setup = _Setup(module, tmp_path / "lock.json")
+    setup.lock(module, pinned={"rate": 0.5})
+    assert setup.names(module.Term(0.5))[0] == {"Term"}
+    used, skipped = setup.names(module.Term(0.6))
+    assert not used and "does not read rate" in skipped["Term"]
+
+
+def test_a_subclass_is_not_the_class(package, tmp_path):
+    module = package()
+    setup = _Setup(module, tmp_path / "lock.json")
+    setup.lock(module)
+
+    class Sub(module.Term):
+        pass
+
+    assert setup.names(Sub()) == (set(), {})
+
+
+def test_the_framework_does_not_depend_on_metal():
+    """``mirror`` is meant to be reusable by a package for another machine."""
+    import ast
+    from pathlib import Path
+
+    for path in Path(fingerprint.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                     else [node.module] if isinstance(node, ast.ImportFrom) else [])
+            for name in names:
+                assert not name.startswith("mlx"), path
+                assert (not name.startswith("jcm_metal")
+                        or name.startswith("jcm_metal.mirror")), path
+    assert nnx  # the reference package needs it

@@ -153,17 +153,19 @@ def _enclosing(qualname: str) -> str:
 
 
 @contextlib.contextmanager
-def watch(package: str = "jcm") -> Iterator[set[str]]:
-    """Collect ``module:qualname`` of ``package``'s functions that run.
+def watch(packages: Iterable[str] = ("jcm",)) -> Iterator[set[str]]:
+    """Collect ``module:qualname`` of the ``packages``' functions that run.
 
     JAX only runs a function's Python when it traces it, so the caller clears
     JAX's caches first (``jax.clear_caches()``) and traces inside.
     """
-    root = str(Path(importlib.import_module(package).__file__).parent) + "/"
+    roots = {str(Path(importlib.import_module(p).__file__).parent) + "/": p
+             for p in packages}
+    prefixes = tuple(roots)
     codes: set[types.CodeType] = set()
 
     def profile(frame, event, _arg):
-        if event == "call" and frame.f_code.co_filename.startswith(root):
+        if event == "call" and frame.f_code.co_filename.startswith(prefixes):
             codes.add(frame.f_code)
 
     names: set[str] = set()
@@ -174,16 +176,17 @@ def watch(package: str = "jcm") -> Iterator[set[str]]:
     finally:
         sys.setprofile(previous)
         for code in codes:
+            root = next(r for r in roots if code.co_filename.startswith(r))
             relative = Path(code.co_filename).relative_to(root).with_suffix("")
             parts = [p for p in relative.parts if p != "__init__"]
-            module = ".".join([package, *parts])
+            module = ".".join([roots[root], *parts])
             qualname = _enclosing(code.co_qualname)
             if qualname in _definitions(code.co_filename):
                 names.add(f"{module}:{qualname}")
 
 
-def record(names: Iterable[str], package: str = "jcm") -> dict[str, str]:
-    """Hash ``names`` and the module-level data of ``package`` they refer to."""
+def record(names: Iterable[str]) -> dict[str, str]:
+    """Hash ``names`` and the module-level data they refer to."""
     names = sorted(names)
     result = current(names)
     for name in names:

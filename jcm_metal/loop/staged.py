@@ -1,13 +1,16 @@
-"""Staged Apple Silicon Metal execution for column-vectorized ComposablePhysics.
+"""One step of the column physics, with mirrors on the GPU between JAX blocks.
 
-Partitions a term list into fused ``@jax.jit`` pure-JAX blocks interleaved with
-concrete Metal-accelerated terms, holding step-start tracers and accumulated
-tracer tendencies in MLX GPU memory across Metal aerosol/transport stages
-(eliminating repeated 33-tracer ``jnp.stack``/unpack kernels and JAX<->MLX
-transfers) while syncing only the minimal tracer subset read or modified by
-intervening pure-JAX blocks via ``Jaxpr`` dataflow analysis. Traced calls
-(``jax.jit``, ``jax.grad``, ``jax.vmap``, ``jax.eval_shape``) bypass this module
-and execute the standard pure-JAX loop.
+The terms run in jcm's order. A term with a mirror in use
+(:mod:`jcm_metal.mirrors`) runs as a Metal kernel; each run of terms without one
+is compiled into a single JAX block. Step-start tracers and the running tracer
+tendencies stay in MLX memory for the whole step, because stacking and unpacking
+some thirty tracers around every kernel costs more than the kernels. A JAX block
+gets only the tracers it reads, which its jaxpr tells
+(:func:`_compile_pruned_runner`), and only those are copied.
+
+Which diagnostics a kernel hands back as JAX arrays follows from which terms run
+as JAX (:func:`_step_settings`), so taking one mirror out of use changes what its
+neighbours hand over and nothing else.
 """
 
 from __future__ import annotations
@@ -30,84 +33,49 @@ from jcm.physics_interface import (
     PhysicsTendency,
 )
 from jcm.terrain import TerrainData
-from jcm.utils import has_tracer
 
 from jcm_metal import runtime
+from jcm_metal.mirrors import REGISTRY, Selection
 from jcm_metal.runtime import metal_kernel, mx
 
-MPS_METAL_TERM_NAMES: frozenset[str] = frozenset({
-    "aerosol_carry_seeder",
-    "reset_emission_fluxes",
-    "jam_seasalt_emissions",
-    "jam_dms_emissions",
-    "jam_dust_emissions",
-    "jam_anthropogenic_emissions",
-    "jam_volcanic_emissions",
-    "tracer_vertical_diffusion",
-    "convective_tracer_transport",
-    "jam_prescribed_oxidants",
-    "jam_sulfur_gas_chemistry",
-    "jam_m7_jax_microphysics",
-    "jam_optics",
-    "ham_activation",
-    "jam_ice_nucleation",
-    "jam_sedimentation",
-    "jam_dry_deposition",
-    "rrtmgp_radiation",
-    "tte_tke_vertical_diffusion",
-    "tiedtke_convection",
-    "lohmann_2m_microphysics",
-    "jam_aqueous_sulfur",
-    "jam_wet_deposition",
-    "hines_gwd",
-    "lott_miller_sso",
-})
-
-_DEFERRED_EMISSION_TERMS: frozenset[str] = frozenset({
-    "reset_emission_fluxes",
-    "jam_seasalt_emissions",
-    "jam_dms_emissions",
-    "jam_dust_emissions",
-    "jam_anthropogenic_emissions",
-    "jam_volcanic_emissions",
-})
-
-_NO_TENDENCY_RUN_TERMS: frozenset[str] = frozenset({
-    "jam_prescribed_oxidants",
-    "rrtmgp_radiation",
-    "tiedtke_convection",
-    "hines_gwd",
-    "lott_miller_sso",
-})
-
-_SUBSET_TENDENCY_RUN_TERMS: dict[str, tuple[str, ...]] = {
-    "tte_tke_vertical_diffusion": ("qc", "qi"),
-    "lohmann_2m_microphysics": ("qc", "qi", "qnc", "qni"),
+#: jcm terms that run as JAX and read only the surface-level fields of these
+#: diagnostics. Their kernels always hand those back, so such a reader does not
+#: make them hand back the column fields too. This is knowledge about the terms'
+#: code, so it is trusted only while that code is what the lock recorded.
+_SURFACE_READERS = {
+    "convection": (
+        REGISTRY.rely_on("SlimLand", "jcm.physics.surface.slim.slim_term:SlimLand"),
+        REGISTRY.rely_on("EchamSurfaceExchange", "jcm.physics.surface.echam."
+                         "surface_exchange_publisher:EchamSurfaceExchange"),
+    ),
+    "vertical_diffusion": (
+        REGISTRY.rely_on("EchamSurface", "jcm.physics.surface.echam."
+                         "surface_physics:EchamSurface"),
+        "EchamSurfaceExchange",
+    ),
 }
+
+#: The per-cell fields of the activation kernel.
+_ACTIVATION_CELLS = ("activated_cdnc", "activation_potential",
+                     "activated_fraction", "_activation_updraft_mean")
 
 _ENTRY_CACHE: dict[tuple, Any] = {}
 _EXIT_CACHE: dict[tuple, Any] = {}
 _MLX_KERN_CACHE: dict[tuple, Any] = {}
-
-# Stage plans, split term states, compiled JAX blocks and per-composition
-# metadata, held per physics object. Their keys are term ids, which identify a
-# term only while it lives, and the split states do not keep their terms
-# alive; scoping the entries to the (weakly held) physics that owns the terms
-# means a model built later can never be served another model's parameters or
-# compiled block under a reused id, and a sweep that builds many models frees
-# each one's entries with it.
-_PHYSICS_SCOPED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
-def _scoped(physics: Any, name: str) -> dict:
-    """Return ``physics``'s cache dict called ``name``, creating it if needed."""
-    per = _PHYSICS_SCOPED.get(physics)
-    if per is None:
-        per = {}
-        _PHYSICS_SCOPED[physics] = per
-    return per.setdefault(name, {})
 _BUDGET_SPEC_CACHE: dict[tuple[str, ...], tuple[tuple[str, ...], tuple[tuple[int, ...], ...]]] = {}
 _BUDGET_FINISH_CACHE: dict[tuple[tuple[str, ...], bool], Any] = {}
+
+# Stage plans, split term states, compiled JAX blocks and step settings, per
+# choice of mirrors. Their keys are term ids, which identify a term only while
+# it lives; a selection lives as long as the physics that owns the terms, and
+# the entries go with it.
+_PER_SELECTION: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _scoped(selection: Selection, name: str) -> dict:
+    """Return the cache called ``name`` of ``selection``, creating it if needed."""
+    return _PER_SELECTION.setdefault(selection, {}).setdefault(name, {})
+
 
 _EXTRA_METAL_PREP_TRACERS: frozenset[str] = _NON_NEGATIVE_TRACERS | frozenset({
     "n2o_vmr",
@@ -117,42 +85,6 @@ _EXTRA_METAL_PREP_TRACERS: frozenset[str] = _NON_NEGATIVE_TRACERS | frozenset({
 })
 
 _MLX_HEADER = "#include <metal_stdlib>\nusing namespace metal;\n"
-
-
-def has_mps_metal_terms(physics: Any) -> bool:
-    """Return True when ``physics`` is a column-vectorized composition with Metal terms."""
-    if not getattr(physics, "vectorize_columns", False):
-        return False
-    if getattr(physics, "_column_state_sharding", None) is not None:
-        return False
-    return any(
-        getattr(t, "name", "") in MPS_METAL_TERM_NAMES
-        for t in getattr(physics, "terms", ())
-    )
-
-
-def can_use_mps_staged(
-    physics: Any,
-    state: PhysicsState,
-    forcing: ForcingData,
-    terrain: TerrainData,
-    prev_physics_data: Any,
-) -> bool:
-    """Return True when concrete float32 MPS staged execution is applicable."""
-    if (
-        not _MLX_AVAILABLE
-        or jax.default_backend() != "mps"
-        or not has_mps_metal_terms(physics)
-        or isinstance(state.temperature, jax.core.Tracer)
-        or getattr(getattr(state.temperature, "device", None), "platform", None) != "mps"
-        or state.temperature.dtype != jnp.float32
-        or state.temperature.ndim != 3
-    ):
-        return False
-    param_state = nnx.state(physics, nnx.Param)
-    return not has_tracer(
-        state, forcing, terrain, prev_physics_data, param_state
-    )
 
 
 def jax_to_mx(arr_j: Any) -> Any:
@@ -429,39 +361,34 @@ def _apply_jax_deltas_to_mlx(
     return acc_tr_mx
 
 
-def _get_stage_plan(physics: Any) -> list:
-    terms = list(physics.terms)
-    key = tuple(id(t) for t in terms)
-    plans = _scoped(physics, "plan")
-    cached = plans.get(key)
-    if cached is not None:
-        return cached
+def _get_stage_plan(physics: Any, selection: Selection) -> list:
+    """Split the terms into stages, in order.
 
+    A stage is ``("metal", term)``, ``("fused_tracers", vdiff, convective)`` for
+    the two tracer transports one kernel does together, or
+    ``("jax_block", terms)``.
+    """
+    plans = _scoped(selection, "plan")
+    if "stages" in plans:
+        return plans["stages"]
     stages: list = []
+    terms = list(physics.terms)
     i = 0
-    n = len(terms)
-    while i < n:
-        t = terms[i]
-        t_name = getattr(t, "name", "")
-        if (
-            i + 1 < n
-            and t_name == "tracer_vertical_diffusion"
-            and getattr(terms[i + 1], "name", "") == "convective_tracer_transport"
-        ):
-            stages.append(("vdiff_conv_pair", t, terms[i + 1]))
-            i += 2
-        elif t_name in MPS_METAL_TERM_NAMES:
-            stages.append(("metal", t))
+    while i < len(terms):
+        mirror = selection.get(terms[i])
+        following = selection.get(terms[i + 1]) if i + 1 < len(terms) else None
+        if mirror is None:
+            if not stages or stages[-1][0] != "jax_block":
+                stages.append(("jax_block", ()))
+            stages[-1] = ("jax_block", (*stages[-1][1], terms[i]))
+        elif (hasattr(following, "can_fuse")
+              and following.can_fuse(terms[i], selection)):
+            stages.append(("fused_tracers", terms[i], terms[i + 1]))
             i += 1
         else:
-            block = [t]
-            i += 1
-            while i < n and getattr(terms[i], "name", "") not in MPS_METAL_TERM_NAMES:
-                block.append(terms[i])
-                i += 1
-            stages.append(("jax_block", tuple(block)))
-
-    plans[key] = stages
+            stages.append(("metal", terms[i]))
+        i += 1
+    plans["stages"] = stages
     return stages
 
 
@@ -772,7 +699,7 @@ def _get_entry_prep_notr_jit(
 
 
 def get_needed_state_tr_indices(
-    physics: Any, tracer_keys: tuple[str, ...]
+    physics: Any, tracer_keys: tuple[str, ...], selection: Selection | None = None
 ) -> tuple[int, ...] | None:
     """Return sorted ``tracer_keys`` indices read in JAX across ``physics``, or ``None`` if uncompiled."""
     needed: set[int] = {
@@ -780,13 +707,13 @@ def get_needed_state_tr_indices(
         for i, nm in enumerate(tracer_keys)
         if nm in _EXTRA_METAL_PREP_TRACERS
     }
-    stages = _get_stage_plan(physics)
-    for stage in stages:
+    selection = selection or REGISTRY.select(physics)
+    for stage in _get_stage_plan(physics, selection):
         if stage[0] != "jax_block":
             continue
         block_ids = tuple(id(t) for t in stage[1])
         sub_key = (block_ids, tracer_keys)
-        st_reads = _scoped(physics, "block_reads").get(sub_key)
+        st_reads = _scoped(selection, "block_reads").get(sub_key)
         if st_reads is None:
             return None
         needed.update(st_reads)
@@ -967,9 +894,9 @@ def _get_exit_reshape_partial_jit(
     return _reshape
 
 
-def _split_block_terms(physics: Any, block_terms: tuple[Any, ...]):
+def _split_block_terms(selection: Selection, block_terms: tuple[Any, ...]):
     block_ids = tuple(id(t) for t in block_terms)
-    splits = _scoped(physics, "split")
+    splits = _scoped(selection, "split")
     cached = splits.get(block_ids)
     if cached is not None:
         return cached
@@ -1053,7 +980,7 @@ def _finalize_inside_jit(
 
 
 def _get_or_compile_jax_block(
-    physics: Any,
+    selection: Selection,
     block_ids: tuple[int, ...],
     specs: tuple[Any, ...],
     is_nnx: tuple[bool, ...],
@@ -1071,7 +998,7 @@ def _get_or_compile_jax_block(
         band_config,
         in_treedef,
     )
-    blocks = _scoped(physics, "block")
+    blocks = _scoped(selection, "block")
     cached = blocks.get(key)
     if cached is not None or sample_args is None:
         return cached
@@ -1154,7 +1081,7 @@ def _get_or_compile_jax_block(
         n_tracers=len(tracer_keys),
     )
     blocks[key] = compiled
-    _scoped(physics, "block_reads")[(block_ids, tracer_keys)] = compiled[2]
+    _scoped(selection, "block_reads")[(block_ids, tracer_keys)] = compiled[2]
     return compiled
 
 
@@ -1220,137 +1147,78 @@ def _run_exit_only_pruned(
     return runner(*call_args)
 
 
-@functools.lru_cache(maxsize=8)
-def _get_accum_main_jit():
-    @jax.jit
-    def _accum(acc_u, acc_v, acc_t, acc_q, du, dv, dt_arr, dq):
-        return acc_u + du, acc_v + dv, acc_t + dt_arr, acc_q + dq
+def _step_settings(physics: Any, selection: Selection) -> dict[str, Any]:
+    """Work out what each kernel must hand back to JAX in this composition.
 
-    return _accum
+    The ``*_jax_readers`` are the names of the terms that read a kernel's
+    result as a JAX array. A kernel with no such reader keeps the result on the
+    GPU and puts zeros of the right shape in the diagnostics.
+    """
+    names = {id(t): getattr(t, "name", "") for t in physics.terms}
 
+    def declares(term, *keys):
+        declared = (set(getattr(term, "requires", ()))
+                    | set(getattr(term, "optional_requires", ())))
+        return bool(declared.intersection(keys))
 
-def _run_metal_term(
-    term: Any,
-    vec_state: PhysicsState,
-    state_tr_tup: tuple[jax.Array, ...],
-    state_tr_mx: Any,
-    acc_u: jax.Array,
-    acc_v: jax.Array,
-    acc_t: jax.Array,
-    acc_q: jax.Array,
-    acc_tr_list: list[jax.Array],
-    acc_tr_mx: Any,
-    stale_in_jax: set[int],
-    mlx_ctx: dict[str, Any],
-    tracer_keys: tuple[str, ...],
-    tr_idx_map: dict[str, int],
-    dyn_diag: dict,
-    dt_seconds: float,
-    band_config: Any,
-    forcing: ForcingData,
-    terrain: TerrainData,
-    mps_dev: Any,
-):
-    mlx_fn = getattr(term, "_call_mps_mlx", None)
-    if mlx_fn is not None:
-        res = mlx_fn(
-            vec_state=vec_state,
-            state_tr_mx=state_tr_mx,
-            acc_u=acc_u,
-            acc_v=acc_v,
-            acc_t=acc_t,
-            acc_q=acc_q,
-            acc_tr_mx=acc_tr_mx,
-            stale_in_jax=stale_in_jax,
-            mlx_ctx=mlx_ctx,
-            tr_idx_map=tr_idx_map,
-            dyn_diag=dyn_diag,
-            dt_seconds=dt_seconds,
-            forcing=forcing,
-            terrain=terrain,
-            mps_dev=mps_dev,
-        )
-        if res is not None:
-            return res
+    def readers(*keys, after=()):
+        found = []
+        for term in after or physics.terms:
+            mirror = selection.get(term)
+            if mirror is not None:
+                if mirror.reads_in_jax().intersection(keys):
+                    found.append(names[id(term)])
+            elif declares(term, *keys):
+                kind = type(term).__name__
+                if not (kind in _SURFACE_READERS.get(keys[0], ())
+                        and REGISTRY.usable(kind)[0]):
+                    found.append(names[id(term)])
+        return tuple(found)
 
-    if mlx_ctx.get("pending_qc_qi_dq_mx") is not None:
-        p_qci = mlx_ctx.pop("pending_qc_qi_dq_mx")
-        p_qci_idx = mlx_ctx.pop("pending_qc_qi_idx")
-        acc_tr_mx = accum_tracer_dq_mlx(acc_tr_mx, p_qci, p_qci_idx)
-        stale_in_jax.update(p_qci_idx)
-        mlx_ctx["acc_tr_is_zero"] = False
-
-    t_name = getattr(term, "name", "")
-    if t_name in _NO_TENDENCY_RUN_TERMS:
-        run_tr = {}
-    elif t_name in _SUBSET_TENDENCY_RUN_TERMS:
-        sub_names = _SUBSET_TENDENCY_RUN_TERMS[t_name]
-        needed_idx = tuple(tr_idx_map[nm] for nm in sub_names if nm in tr_idx_map)
-        _sync_jax_slices_from_mlx(
-            acc_tr_mx, acc_tr_list, stale_in_jax, needed_idx, mps_dev
-        )
-        run_tr = {
-            nm: acc_tr_list[tr_idx_map[nm]]
-            for nm in sub_names
-            if nm in tr_idx_map
-        }
-    else:
-        all_idx = tuple(range(len(tracer_keys)))
-        _sync_jax_slices_from_mlx(
-            acc_tr_mx, acc_tr_list, stale_in_jax, all_idx, mps_dev
-        )
-        run_tr = {nm: acc_tr_list[i] for i, nm in enumerate(tracer_keys)}
-
-    diag_in = {
-        **dyn_diag,
-        "_dt_seconds": dt_seconds,
-        "_band_config": band_config,
-        "_tendency_run": {
-            "u_wind": acc_u,
-            "v_wind": acc_v,
-            "temperature": acc_t,
-            "specific_humidity": acc_q,
-            "tracers": run_tr,
-        },
+    terms = list(physics.terms)
+    convection = next((i for i, t in enumerate(terms)
+                       if selection.name_of(t) == "TiedtkeConvection"), None)
+    after_convection = [] if convection is None else terms[convection + 1:]
+    gravity_waves = [i for i, t in enumerate(terms[:-1])
+                     if selection.name_of(t) == "HinesGwd"
+                     and getattr(selection.get(terms[i + 1]),
+                                 "takes_pending_gravity_waves", False)]
+    return {
+        "band_config": physics.band_config,
+        "jam_jax_readers": readers("_jam_state"),
+        "act_jax_readers": readers("_jam_activation"),
+        "act_cell_jax_readers": readers(*_ACTIVATION_CELLS),
+        "vdiff_3d_jax_readers": readers("vertical_diffusion"),
+        "conv_jax_readers": (readers("convection", after=after_convection)
+                             if after_convection else ()),
+        # Convection need not publish the state it leaves if no one reads it.
+        "skip_post_conv_thermo": not any(
+            declares(t, "thermo_run") for t in after_convection),
+        "fuse_hines_into_sso": bool(gravity_waves),
     }
-    tend, diag_out = term(vec_state, diag_in, forcing, terrain)
-    acc_u, acc_v, acc_t, acc_q = _get_accum_main_jit()(
-        acc_u,
-        acc_v,
-        acc_t,
-        acc_q,
-        tend.u_wind,
-        tend.v_wind,
-        tend.temperature,
-        tend.specific_humidity,
-    )
-    present = tuple(
-        (nm, tr_idx_map[nm]) for nm in tend.tracers if nm in tr_idx_map
-    )
-    if present:
-        indices = tuple(idx for _, idx in present)
-        deltas = tuple(tend.tracers[nm] for nm, _ in present)
-        acc_tr_mx = _apply_jax_deltas_to_mlx(
-            acc_tr_mx, stale_in_jax, indices, deltas
-        )
-    clean_diag = {
-        k: v
-        for k, v in diag_out.items()
-        if k not in ("_dt_seconds", "_band_config", "_tendency_run")
-    }
-    return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, clean_diag
 
 
-def compute_tendencies_columns_mps(
+def compute_tendencies(
     physics: Any,
     state: PhysicsState,
     forcing: ForcingData,
     terrain: TerrainData,
     prev_physics_data: Any = None,
     *,
+    selection: Selection | None = None,
     mlx_bridge: dict[str, Any] | None = None,
 ):
-    """Execute column-vectorized physics via fused JIT blocks + MLX-resident tracers."""
+    """Compute the physics tendencies of one step.
+
+    The mirror of ``ComposablePhysics.compute_tendencies``, whose arguments and
+    results these are. With ``mlx_bridge``, the MLX-resident run loop's
+    fields, the tracers are taken from it and the tracer tendencies left on the
+    GPU: the return value is then ``(tendencies, acc_tr_mx, diagnostics)``.
+
+    ``selection`` overrides which mirrors are used (the parity check uses it to
+    isolate one).
+    """
+    selection = selection or REGISTRY.select(physics)
     nlev, nlon, nlat = state.temperature.shape
     ncols = nlon * nlat
     mps_dev = runtime.device()
@@ -1410,128 +1278,19 @@ def compute_tendencies_columns_mps(
     acc_tr_list = [z] * n_tr
 
     stale_in_jax: set[int] = set()
-    term_ids_key = tuple(id(t) for t in physics.terms)
-    nic_val = None
-    for t in physics.terms:
-        if getattr(t, "name", "") == "lohmann_2m_microphysics" and hasattr(t, "params"):
-            nic_raw = t.params.get_value().nic_cirrus
-            nic_val = nic_raw if isinstance(nic_raw, int) else int(nic_raw)
-            break
-    meta_cache_key = (term_ids_key, nic_val, physics.band_config)
-    meta_cache = _scoped(physics, "meta")
-    cached_meta = meta_cache.get(meta_cache_key)
-    if cached_meta is None:
-        jam_jax_readers = tuple(
-            getattr(t, "name", "")
-            for t in physics.terms
-            if "_jam_state" in getattr(t, "requires", ())
-            and getattr(t, "name", "") not in MPS_METAL_TERM_NAMES
+    settings_cache = _scoped(selection, "settings")
+    if physics.band_config not in settings_cache:
+        settings_cache[physics.band_config] = (
+            _step_settings(physics, selection),
+            physics._slot_names() if physics.post_physics_fields() else (),
         )
-        act_jax_readers = tuple(
-            getattr(t, "name", "")
-            for t in physics.terms
-            if "_jam_activation" in getattr(t, "requires", ())
-            and getattr(t, "name", "") not in MPS_METAL_TERM_NAMES
-        )
-        _act_cell_keys = frozenset({
-            "activated_cdnc",
-            "activation_potential",
-            "activated_fraction",
-            "_activation_updraft_mean",
-        })
-        act_cell_jax_readers_list: list[str] = []
-        for t in physics.terms:
-            tn = getattr(t, "name", "")
-            if tn not in MPS_METAL_TERM_NAMES:
-                t_reqs = set(getattr(t, "requires", ())) | set(
-                    getattr(t, "optional_requires", ())
-                )
-                if t_reqs & _act_cell_keys:
-                    act_cell_jax_readers_list.append(tn)
-            elif tn == "jam_wet_deposition":
-                if (
-                    getattr(t, "scheme", "ham") != "ham"
-                    and getattr(t, "_stratiform_nucleation", "ham") != "ham"
-                ) or (
-                    getattr(t, "scheme", "ham") == "ham"
-                    and getattr(t, "_nucleation_activation", "ham_arg") != "ham_arg"
-                ):
-                    act_cell_jax_readers_list.append(tn)
-            elif tn == "lohmann_2m_microphysics":
-                if nic_val is not None and nic_val != 2:
-                    act_cell_jax_readers_list.append(tn)
-
-        seen_conv = False
-        conv_jax_readers_list: list[str] = []
-        thermo_post_conv_readers_list: list[str] = []
-        term_names_seq = [getattr(t, "name", "") for t in physics.terms]
-        fuse_hines_into_sso = any(
-            term_names_seq[i] == "hines_gwd"
-            and term_names_seq[i + 1] == "lott_miller_sso"
-            for i in range(len(term_names_seq) - 1)
-        )
-        for t in physics.terms:
-            tn = getattr(t, "name", "")
-            if tn == "tiedtke_convection":
-                seen_conv = True
-                continue
-            if not seen_conv:
-                continue
-            reqs = tuple(getattr(t, "requires", ())) + tuple(
-                getattr(t, "optional_requires", ())
-            )
-            if "thermo_run" in reqs:
-                thermo_post_conv_readers_list.append(tn)
-            if tn in (
-                "lohmann_2m_microphysics",
-                "jam_wet_deposition",
-                "slim_land",
-                "echam_surface_exchange",
-            ):
-                continue
-            if "convection" in reqs:
-                conv_jax_readers_list.append(tn)
-
-        vdiff_3d_jax_readers_list: list[str] = []
-        for t in physics.terms:
-            tn = getattr(t, "name", "")
-            if tn in MPS_METAL_TERM_NAMES or tn in (
-                "echam_surface",
-                "echam_surface_exchange",
-            ):
-                continue
-            t_reqs = set(getattr(t, "requires", ())) | set(
-                getattr(t, "optional_requires", ())
-            )
-            if "vertical_diffusion" in t_reqs:
-                vdiff_3d_jax_readers_list.append(tn)
-
-        static_ctx_base = {
-            "jam_jax_readers": jam_jax_readers,
-            "act_jax_readers": act_jax_readers,
-            "act_cell_jax_readers": tuple(act_cell_jax_readers_list),
-            "vdiff_3d_jax_readers": tuple(vdiff_3d_jax_readers_list),
-            "conv_jax_readers": tuple(conv_jax_readers_list),
-            "skip_post_conv_thermo": not bool(thermo_post_conv_readers_list),
-            "fuse_hines_into_sso": fuse_hines_into_sso,
-            "band_config": physics.band_config,
-        }
-        slot_names_c = (
-            physics._slot_names() if physics.post_physics_fields() else ()
-        )
-        stages_c = _get_stage_plan(physics)
-        cached_meta = (
-            static_ctx_base,
-            slot_names_c,
-            physics._STEP_LOCAL_KEYS,
-            physics._INTERNAL_DIAGNOSTIC_KEYS,
-            stages_c,
-        )
-        meta_cache[meta_cache_key] = cached_meta
-
-    static_ctx_base, slot_names, step_local_keys, internal_keys, stages = cached_meta
+    settings, slot_names = settings_cache[physics.band_config]
+    step_local_keys = physics._STEP_LOCAL_KEYS
+    internal_keys = physics._INTERNAL_DIAGNOSTIC_KEYS
+    stages = _get_stage_plan(physics, selection)
     mlx_ctx: dict[str, Any] = {
-        **static_ctx_base,
+        **settings,
+        "mirrors": selection,
         "acc_tr_is_zero": True,
     }
     if mlx_bridge is not None:
@@ -1560,279 +1319,95 @@ def compute_tendencies_columns_mps(
     dt_seconds = float(physics.dt_seconds)
     band_config = physics.band_config
 
-    for stage in stages:
-        kind = stage[0]
-        if mlx_ctx.get("pending_gwd_d3_mx") is not None and not (
-            kind == "metal"
-            and getattr(stage[1], "name", "") == "lott_miller_sso"
-        ):
-            from jcm_metal.kernels import hines_metal as _hines_metal
+    def flush(stage=None, reads=None):
+        """Apply results left pending on the GPU that ``stage`` does not take.
 
-            p_d3 = mlx_ctx.pop("pending_gwd_d3_mx")
-            d3_mx = mx.stack([p_d3[0], p_d3[1], p_d3[2]], axis=0)
-            mx.eval(d3_mx)
-            d3_j = jax.device_put(np.array(d3_mx, copy=False), mps_dev)
-            acc_u, acc_v, acc_t = _hines_metal._get_hines_add3_jit()(
-                acc_u, acc_v, acc_t, d3_j
-            )
-        if mlx_ctx.get("emi_pending", False) and not (
-            kind == "metal"
-            and getattr(stage[1], "name", "") in _DEFERRED_EMISSION_TERMS
-        ):
-            from jcm_metal.kernels.emissions_metal import (
-                flush_pending_emissions_mlx,
-            )
+        ``reads`` is the set of tracers a JAX stage reads the tendency of, if
+        known: a pending tendency it does not read can stay pending.
+        """
+        nonlocal acc_u, acc_v, acc_t, acc_tr_mx, dyn_diag
+        mirror = selection.get(stage[1]) if stage and stage[0] == "metal" else None
+        if (mlx_ctx.get("pending_gwd_d3_mx") is not None
+                and not getattr(mirror, "takes_pending_gravity_waves", False)):
+            from jcm_metal.kernels import hines
 
-            acc_tr_mx, dyn_diag = flush_pending_emissions_mlx(
-                acc_tr_mx, stale_in_jax, mlx_ctx, dyn_diag, mps_dev
-            )
-        if mlx_ctx.get("pending_qc_qi_dq_mx") is not None and not (
-            (
-                kind == "metal"
-                and getattr(stage[1], "name", "")
-                in ("tiedtke_convection", "lohmann_2m_microphysics")
-            )
-            or (
-                kind == "jax_block"
-                and all(
-                    getattr(bt, "name", "") == "echam_surface"
-                    for bt in stage[1]
-                )
-            )
-        ):
-            p_qci = mlx_ctx.pop("pending_qc_qi_dq_mx")
-            p_qci_idx = mlx_ctx.pop("pending_qc_qi_idx")
-            acc_tr_mx = accum_tracer_dq_mlx(acc_tr_mx, p_qci, p_qci_idx)
-            stale_in_jax.update(p_qci_idx)
+            acc_u, acc_v, acc_t = hines.flush_pending(
+                acc_u, acc_v, acc_t, mlx_ctx, mps_dev)
+        if (mlx_ctx.get("emi_pending", False)
+                and not getattr(mirror, "defers_emissions", False)):
+            from jcm_metal.kernels import emissions
+
+            acc_tr_mx, dyn_diag = emissions.flush_pending(
+                acc_tr_mx, stale_in_jax, mlx_ctx, dyn_diag, mps_dev)
+        if (mlx_ctx.get("pending_qc_qi_dq_mx") is not None
+                and not getattr(mirror, "takes_pending_cloud_water", False)
+                and (reads is None
+                     or not reads.isdisjoint(mlx_ctx["pending_qc_qi_idx"]))):
+            indices = mlx_ctx.pop("pending_qc_qi_idx")
+            acc_tr_mx = accum_tracer_dq_mlx(
+                acc_tr_mx, mlx_ctx.pop("pending_qc_qi_dq_mx"), indices)
+            stale_in_jax.update(indices)
             mlx_ctx["acc_tr_is_zero"] = False
-        if kind == "jax_block":
-            block_ids, specs, is_nnx, mod_states = _split_block_terms(
-                physics, stage[1]
-            )
-            probe_args = (
-                mod_states,
-                vec_state_notr,
-                state_tr_tup,
-                acc_u,
-                acc_v,
-                acc_t,
-                acc_q,
-                tuple(acc_tr_list),
-                dyn_diag,
-                forcing,
-                terrain,
-            )
-            in_treedef = jax.tree_util.tree_structure(probe_args)
-            cached = _get_or_compile_jax_block(
-                physics=physics,
-                block_ids=block_ids,
-                specs=specs,
-                is_nnx=is_nnx,
-                tracer_keys=tracer_keys,
-                dt_seconds=dt_seconds,
+
+    def run_mirror(call, **extra):
+        nonlocal acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+        before = acc_tr_mx
+        acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag = call(
+            vec_state=vec_state, state_tr_mx=state_tr_mx,
+            acc_u=acc_u, acc_v=acc_v, acc_t=acc_t, acc_q=acc_q,
+            acc_tr_mx=acc_tr_mx, stale_in_jax=stale_in_jax, mlx_ctx=mlx_ctx,
+            tr_idx_map=tr_idx_map, dyn_diag=dyn_diag, dt_seconds=dt_seconds,
+            forcing=forcing, terrain=terrain, mps_dev=mps_dev, **extra)
+        if acc_tr_mx is not before:
+            mlx_ctx["acc_tr_is_zero"] = False
+
+    for stage in stages:
+        if stage[0] == "metal":
+            flush(stage)
+            run_mirror(selection.get(stage[1]))
+            continue
+        if stage[0] == "fused_tracers":
+            flush(stage)
+            run_mirror(selection.get(stage[2]).run_fused, vdiff_term=stage[1])
+            continue
+
+        block_ids, specs, is_nnx, mod_states = _split_block_terms(
+            selection, stage[1])
+
+        def block_args():
+            return (mod_states, vec_state_notr, state_tr_tup, acc_u, acc_v,
+                    acc_t, acc_q, tuple(acc_tr_list), dyn_diag, forcing, terrain)
+
+        def lookup(sample_args=None):
+            return _get_or_compile_jax_block(
+                selection=selection, block_ids=block_ids, specs=specs,
+                is_nnx=is_nnx, tracer_keys=tracer_keys, dt_seconds=dt_seconds,
                 band_config=band_config,
-                in_treedef=in_treedef,
-                sample_args=None,
-            )
-            if cached is None:
-                if stale_in_jax:
-                    _sync_jax_slices_from_mlx(
-                        acc_tr_mx,
-                        acc_tr_list,
-                        stale_in_jax,
-                        tuple(sorted(stale_in_jax)),
-                        mps_dev,
-                    )
-                sample_args = (
-                    mod_states,
-                    vec_state_notr,
-                    state_tr_tup,
-                    acc_u,
-                    acc_v,
-                    acc_t,
-                    acc_q,
-                    tuple(acc_tr_list),
-                    dyn_diag,
-                    forcing,
-                    terrain,
-                )
-                cached = _get_or_compile_jax_block(
-                    physics=physics,
-                    block_ids=block_ids,
-                    specs=specs,
-                    is_nnx=is_nnx,
-                    tracer_keys=tracer_keys,
-                    dt_seconds=dt_seconds,
-                    band_config=band_config,
-                    in_treedef=in_treedef,
-                    sample_args=sample_args,
-                )
-                assert cached is not None
-                runner, read_indices, _ = cached
-                call_args = sample_args
-            else:
-                runner, read_indices, _ = cached
-                if read_indices and stale_in_jax:
-                    _sync_jax_slices_from_mlx(
-                        acc_tr_mx,
-                        acc_tr_list,
-                        stale_in_jax,
-                        read_indices,
-                        mps_dev,
-                    )
-                call_args = (
-                    mod_states,
-                    vec_state_notr,
-                    state_tr_tup,
-                    acc_u,
-                    acc_v,
-                    acc_t,
-                    acc_q,
-                    tuple(acc_tr_list),
-                    dyn_diag,
-                    forcing,
-                    terrain,
-                )
+                in_treedef=jax.tree_util.tree_structure(block_args()),
+                sample_args=sample_args)
 
-            acc_u, acc_v, acc_t, acc_q, delta_tr_tup, dyn_diag = runner(*call_args)
-            mod_pairs = tuple(
-                (idx, d) for idx, d in enumerate(delta_tr_tup) if d is not None
-            )
-            if mod_pairs:
-                acc_tr_mx = _apply_jax_deltas_to_mlx(
-                    acc_tr_mx,
-                    stale_in_jax,
-                    tuple(idx for idx, _ in mod_pairs),
-                    tuple(d for _, d in mod_pairs),
-                )
-                mlx_ctx["acc_tr_is_zero"] = False
-        elif kind == "vdiff_conv_pair":
-            vdiff_term, conv_term = stage[1], stage[2]
-            mlx_pair_fn = getattr(conv_term, "run_vdiff_and_conv_mps_mlx", None)
-            fused_res = (
-                mlx_pair_fn(
-                    vdiff_term=vdiff_term,
-                    vec_state=vec_state,
-                    state_tr_mx=state_tr_mx,
-                    acc_u=acc_u,
-                    acc_v=acc_v,
-                    acc_t=acc_t,
-                    acc_q=acc_q,
-                    acc_tr_mx=acc_tr_mx,
-                    stale_in_jax=stale_in_jax,
-                    tr_idx_map=tr_idx_map,
-                    dyn_diag=dyn_diag,
-                    dt_seconds=dt_seconds,
-                    mps_dev=mps_dev,
-                    mlx_ctx=mlx_ctx,
-                )
-                if mlx_pair_fn is not None
-                else None
-            )
-            if fused_res is not None:
-                prev_acc = acc_tr_mx
-                acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag = fused_res
-                if acc_tr_mx is not prev_acc:
-                    mlx_ctx["acc_tr_is_zero"] = False
-            else:
-                prev_acc = acc_tr_mx
-                acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag = _run_metal_term(
-                    vdiff_term,
-                    vec_state,
-                    state_tr_tup,
-                    state_tr_mx,
-                    acc_u,
-                    acc_v,
-                    acc_t,
-                    acc_q,
-                    acc_tr_list,
-                    acc_tr_mx,
-                    stale_in_jax,
-                    mlx_ctx,
-                    tracer_keys,
-                    tr_idx_map,
-                    dyn_diag,
-                    dt_seconds,
-                    band_config,
-                    forcing,
-                    terrain,
-                    mps_dev,
-                )
-                acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag = _run_metal_term(
-                    conv_term,
-                    vec_state,
-                    state_tr_tup,
-                    state_tr_mx,
-                    acc_u,
-                    acc_v,
-                    acc_t,
-                    acc_q,
-                    acc_tr_list,
-                    acc_tr_mx,
-                    stale_in_jax,
-                    mlx_ctx,
-                    tracer_keys,
-                    tr_idx_map,
-                    dyn_diag,
-                    dt_seconds,
-                    band_config,
-                    forcing,
-                    terrain,
-                    mps_dev,
-                )
-                if acc_tr_mx is not prev_acc:
-                    mlx_ctx["acc_tr_is_zero"] = False
-        else:
-            prev_acc = acc_tr_mx
-            acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag = _run_metal_term(
-                stage[1],
-                vec_state,
-                state_tr_tup,
-                state_tr_mx,
-                acc_u,
-                acc_v,
-                acc_t,
-                acc_q,
-                acc_tr_list,
-                acc_tr_mx,
-                stale_in_jax,
-                mlx_ctx,
-                tracer_keys,
-                tr_idx_map,
-                dyn_diag,
-                dt_seconds,
-                band_config,
-                forcing,
-                terrain,
-                mps_dev,
-            )
-            if acc_tr_mx is not prev_acc:
-                mlx_ctx["acc_tr_is_zero"] = False
-
-    if mlx_ctx.get("pending_gwd_d3_mx") is not None:
-        from jcm_metal.kernels import hines_metal as _hines_metal
-
-        p_d3 = mlx_ctx.pop("pending_gwd_d3_mx")
-        d3_mx = mx.stack([p_d3[0], p_d3[1], p_d3[2]], axis=0)
-        mx.eval(d3_mx)
-        d3_j = jax.device_put(np.array(d3_mx, copy=False), mps_dev)
-        acc_u, acc_v, acc_t = _hines_metal._get_hines_add3_jit()(
-            acc_u, acc_v, acc_t, d3_j
-        )
-    if mlx_ctx.get("emi_pending", False):
-        from jcm_metal.kernels.emissions_metal import (
-            flush_pending_emissions_mlx,
-        )
-
-        acc_tr_mx, dyn_diag = flush_pending_emissions_mlx(
-            acc_tr_mx, stale_in_jax, mlx_ctx, dyn_diag, mps_dev
-        )
-    if mlx_ctx.get("pending_qc_qi_dq_mx") is not None:
-        p_qci = mlx_ctx.pop("pending_qc_qi_dq_mx")
-        p_qci_idx = mlx_ctx.pop("pending_qc_qi_idx")
-        acc_tr_mx = accum_tracer_dq_mlx(acc_tr_mx, p_qci, p_qci_idx)
-        stale_in_jax.update(p_qci_idx)
-        mlx_ctx["acc_tr_is_zero"] = False
+        compiled = lookup()
+        flush(stage, None if compiled is None else frozenset(compiled[1]))
+        # Applying a pending result can add a diagnostic, and with it change
+        # which compiled version fits.
+        compiled = lookup()
+        # A block not compiled yet may read anything.
+        reads = (compiled[1] if compiled is not None
+                 else tuple(sorted(stale_in_jax)))
+        if reads and stale_in_jax:
+            _sync_jax_slices_from_mlx(
+                acc_tr_mx, acc_tr_list, stale_in_jax, reads, mps_dev)
+        if compiled is None:
+            compiled = lookup(sample_args=block_args())
+        acc_u, acc_v, acc_t, acc_q, delta_tr_tup, dyn_diag = compiled[0](
+            *block_args())
+        changed = [(i, d) for i, d in enumerate(delta_tr_tup) if d is not None]
+        if changed:
+            acc_tr_mx = _apply_jax_deltas_to_mlx(
+                acc_tr_mx, stale_in_jax, tuple(i for i, _ in changed),
+                tuple(d for _, d in changed))
+            mlx_ctx["acc_tr_is_zero"] = False
+    flush()
 
     if mlx_bridge is not None:
         if "next_conv_raw_mx" in mlx_ctx:

@@ -70,9 +70,13 @@ def parameter_values(term: Any) -> dict[str, Any]:
     return values
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, eq=False)
 class Selection:
-    """The mirrors in use for one physics object."""
+    """The mirrors in use for one physics object.
+
+    Compared and hashed by identity, so it can key whatever is derived from
+    the choice (compiled code, stage plans) for as long as the choice lives.
+    """
 
     mirrors: dict[int, TermMirror]
     #: Why each registered mirror whose term is present is not in use.
@@ -81,6 +85,11 @@ class Selection:
     def get(self, term: Any) -> TermMirror | None:
         """Return the mirror standing in for ``term``, if any."""
         return self.mirrors.get(id(term))
+
+    def name_of(self, term: Any) -> str | None:
+        """Return the name of the mirror standing in for ``term``, if any."""
+        mirror = self.get(term)
+        return None if mirror is None else mirror.name
 
     @property
     def term_names(self) -> frozenset[str]:
@@ -95,6 +104,9 @@ class Registry:
         self.lock = lock
         self.stale_variable = stale_variable
         self.mirrors: dict[str, type[TermMirror]] = {}
+        #: jcm code the package relies on without replacing it, by lock name:
+        #: ``"module:Class"`` of a term, or ``None`` if it is not a term.
+        self.relied_on: dict[str, str | None] = {}
         self._selections: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._reported: set[str] = set()
 
@@ -106,6 +118,14 @@ class Registry:
         cls.name = cls.reference.partition(":")[2]
         self.mirrors[cls.reference] = cls
         return cls
+
+    def rely_on(self, name: str, reference: str | None = None) -> str:
+        """Keep a lock entry for jcm code this package makes assumptions about.
+
+        Ask :meth:`usable` with ``name`` before acting on the assumption.
+        """
+        self.relied_on[name] = reference
+        return name
 
     def for_term(self, term: Any) -> type[TermMirror] | None:
         """Return the mirror registered for exactly ``term``'s class."""
@@ -143,19 +163,22 @@ class Registry:
         return (lock_module.policy(self.stale_variable) == lock_module.WARN,
                 reason)
 
-    def select(self, physics: Any, disabled: Iterable[str] = ()) -> Selection:
+    def select(self, physics: Any, disabled: Iterable[str] = (),
+               verified: bool = True) -> Selection:
         """Return the mirrors to use for ``physics``, decided once per object.
 
-        ``disabled`` names mirrors to leave out, which is how the parity check
-        isolates one of them.
+        The parity check isolates a mirror by naming the others in
+        ``disabled``, and takes them whatever the lock says with
+        ``verified=False``, since it is what writes the lock.
         """
-        key = frozenset(disabled)
+        key = (frozenset(disabled), verified)
         cached = self._selections.setdefault(physics, {})
         if key not in cached:
-            cached[key] = self._select(physics, key)
+            cached[key] = self._select(physics, *key)
         return cached[key]
 
-    def _select(self, physics: Any, disabled: frozenset[str]) -> Selection:
+    def _select(self, physics: Any, disabled: frozenset[str],
+                verified: bool) -> Selection:
         chosen: dict[str, tuple[type[TermMirror], Any]] = {}
         skipped: dict[str, str] = {}
         for term in physics.terms:
@@ -165,12 +188,14 @@ class Registry:
             if cls.name in disabled:
                 skipped[cls.name] = "disabled"
                 continue
-            reason = cls.unsupported(term) or self._pinned_reason(cls.name, term)
+            reason = cls.unsupported(term)
+            if reason is None and verified:
+                reason = self._pinned_reason(cls.name, term)
             if reason is not None:
                 skipped[cls.name] = reason
                 self._report(logging.INFO, cls.name, reason)
                 continue
-            use, stale = self.usable(cls.name)
+            use, stale = self.usable(cls.name) if verified else (True, None)
             if stale is not None:
                 self._report(logging.WARNING, cls.name, stale, used=use)
             if use:
