@@ -4,6 +4,9 @@
     Run every mirror (or those named) against jcm and print the worst fields.
     With ``--write-lock``, record the jcm code each passing mirror was compared
     with. Exits with an error if any fails.
+``parameters``
+    Nudge every parameter of every mirrored term and list those the kernel does
+    not follow. ``--write-lock`` pins them to their present values. Slow.
 ``status``
     Say which mirrors the installed jcm has left behind, and why. Reads source
     files only, so it takes seconds.
@@ -95,6 +98,28 @@ def _write_lock(built, errors) -> None:
     print(f"wrote {len(updates)} entries to {REGISTRY.lock.path}")
 
 
+def parameters(args: argparse.Namespace) -> int:
+    """Audit which parameters the kernels follow."""
+    from jcm_metal.mirrors import REGISTRY
+    from jcm_metal.parity import check, parameters, world
+
+    reference = check.Reference(world.build(cache_dir=args.cache))
+    updates = {}
+    for name in args.only or sorted(reference.present):
+        pinned = {}
+        for parameter, value, verdict in parameters.audit(reference, name):
+            print(f"{name}.{parameter}: {verdict}", flush=True)
+            if verdict != parameters.FOLLOWS:
+                pinned[parameter] = value
+        if name in REGISTRY.lock.entries:
+            entry = {k: v for k, v in REGISTRY.lock.entries[name].items()
+                     if k != "pinned"}
+            updates[name] = {**entry, **({"pinned": pinned} if pinned else {})}
+    if args.write_lock:
+        REGISTRY.lock.write(updates, compared_with=_versions())
+    return 0
+
+
 def status(_args: argparse.Namespace) -> int:
     """Report which mirrors are current."""
     import jcm_metal.parity.check  # noqa: F401 - registers what the loop relies on
@@ -127,16 +152,20 @@ def main(argv: list[str] | None = None) -> int:
         prog="jcm-metal", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(required=True)
-    command = commands.add_parser("parity", help="compare the kernels with jcm")
-    command.add_argument("--only", nargs="+", metavar="MIRROR")
+    for name, run, text in (
+            ("parity", parity, "compare the kernels with jcm"),
+            ("parameters", parameters, "find parameters the kernels ignore")):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--only", nargs="+", metavar="MIRROR")
+        command.add_argument("--write-lock", action="store_true")
+        command.add_argument("--cache", type=Path, default=None,
+                             help="directory that keeps the spun-up test world")
+        command.set_defaults(run=run)
+    command = commands.choices["parity"]
     command.add_argument("--fields", type=int, default=12,
                          help="how many differing fields to print")
     command.add_argument("--verbose", action="store_true",
                          help="print fields of passing mirrors; raise on errors")
-    command.add_argument("--write-lock", action="store_true")
-    command.add_argument("--cache", type=Path, default=None,
-                         help="directory that keeps the spun-up test world")
-    command.set_defaults(run=parity)
     command = commands.add_parser("status", help="list mirrors jcm has outrun")
     command.set_defaults(run=status)
     args = parser.parse_args(argv)

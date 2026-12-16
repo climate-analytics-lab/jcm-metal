@@ -1,0 +1,39 @@
+# Compares every kernel with jcm on an ordinary Linux runner: the kernels run in
+# the CPU emulator (jcm_metal/emulator), so no Apple GPU is needed.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      JAX_PLATFORMS: cpu
+      JCM_METAL_EMULATE: "1"
+      JCM_METAL_EMULATOR_CACHE: ${{ github.workspace }}/.emulator-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            jcm-ref.txt
+      - uses: actions/cache@v4
+        with:
+          path: .emulator-cache
+          key: emulator-${{ runner.os }}-${{ github.sha }}
+          restore-keys: emulator-${{ runner.os }}-
+      # jcm-ref.txt names the jcm commit the lock file was written against.
+      - run: pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@$(cat jcm-ref.txt)"
+      - run: pip install -e ".[test]"
+      - run: ruff check .
+      - run: jcm-metal status
+      - run: pytest -q -m "not slow"
+      - run: pytest -q -m slow
+      - run: jcm-metal parity

@@ -9,7 +9,7 @@ wrote it:
 2. the mirror says it supports the term's configuration;
 3. the jcm code it copies is what it was last compared with
    (:mod:`~jcm_metal.mirror.lock`);
-4. the parameters it was found not to read have the values it was compared at;
+4. the parameters it was not seen to follow have the values it was compared at;
 5. the mirrors whose output it takes over directly are in use too.
 """
 
@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Iterable
 
 import jax
 import numpy as np
+from flax import nnx
 
 from jcm_metal.mirror import lock as lock_module
 
@@ -52,22 +53,23 @@ class TermMirror:
         return None
 
 
-def parameter_values(term: Any) -> dict[str, Any]:
-    """Return ``term``'s numeric parameters as ``path: value``.
+def parameter_values(term: Any) -> dict[str, np.ndarray]:
+    """Return ``term``'s numeric parameters by path.
 
-    Parameters are the leaves of the term's ``nnx.Param`` attributes, the same
-    set jcm differentiates with respect to.
+    These are the leaves of its ``nnx.Param`` attributes, the set jcm
+    differentiates with respect to.
     """
-    from flax import nnx
+    if not isinstance(term, nnx.Module):
+        return {}
+    leaves = jax.tree_util.tree_flatten_with_path(nnx.state(term, nnx.Param))[0]
+    return {parameter_name(path): np.asarray(leaf) for path, leaf in leaves}
 
-    values = {}
-    state = nnx.state(term, nnx.Param)
-    for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]:
-        name = "".join(str(getattr(k, "key", None) or getattr(k, "name", None)
-                           or getattr(k, "idx", k)).join((".", ""))
-                       for k in path).lstrip(".")
-        values[name.removesuffix(".value")] = np.asarray(leaf)
-    return values
+
+def parameter_name(path: Any) -> str:
+    """Return the dotted name of one leaf of ``nnx.state(term, nnx.Param)``."""
+    # flax puts each parameter's leaves under a ``value`` attribute.
+    return ".".join(jax.tree_util.keystr((key,), simple=True) for key in path
+                    if getattr(key, "name", None) != "value")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -149,10 +151,12 @@ class Registry:
             return None
         values = parameter_values(term)
         for key, locked in pinned.items():
-            if key in values and not np.array_equal(
-                    np.asarray(values[key], np.float32),
-                    np.asarray(locked, np.float32)):
-                return f"it does not read {key}, which differs from {locked}"
+            if key not in values:
+                return f"its parameter {key} no longer exists"
+            if not np.array_equal(np.asarray(values[key], np.float32),
+                                  np.asarray(locked, np.float32)):
+                return (f"{key} differs from {locked}, and the mirror was not "
+                        "seen to follow it")
         return None
 
     def usable(self, name: str) -> tuple[bool, str | None]:

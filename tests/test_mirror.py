@@ -194,13 +194,18 @@ def test_a_mirror_goes_with_the_one_it_needs(package, tmp_path):
                        "Other": "it needs Term, which is not in use"}
 
 
-def test_a_parameter_the_mirror_does_not_read_is_pinned(package, tmp_path):
+def test_a_pinned_parameter_must_keep_its_value(package, tmp_path):
     module = package()
     setup = _Setup(module, tmp_path / "lock.json")
     setup.lock(module, pinned={"rate": 0.5})
     assert setup.names(module.Term(0.5))[0] == {"Term"}
     used, skipped = setup.names(module.Term(0.6))
-    assert not used and "does not read rate" in skipped["Term"]
+    assert not used and "not seen to follow" in skipped["Term"]
+
+    setup = _Setup(module, tmp_path / "lock.json")
+    setup.lock(module, pinned={"renamed": 0.5})
+    used, skipped = setup.names(module.Term(0.5))
+    assert not used and "no longer exists" in skipped["Term"]
 
 
 def test_a_subclass_is_not_the_class(package, tmp_path):

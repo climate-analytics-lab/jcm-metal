@@ -1,0 +1,63 @@
+# Follows jcm's development branch. Nothing to do if no fingerprint changed. If
+# some did and the kernels still agree with jcm, record the new code; if they do
+# not, open an issue with the comparison (or add to the one that is open).
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  follow-jcm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      JAX_PLATFORMS: cpu
+      JCM_METAL_EMULATE: "1"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - id: jcm
+        run: |
+          sha=$(git ls-remote https://github.com/climate-analytics-lab/jax-gcm refs/heads/dev | cut -f1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@$sha"
+          pip install -e ".[test]"
+      - id: status
+        run: |
+          stale=false
+          jcm-metal status > status.txt || stale=true
+          cat status.txt
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
+      - id: parity
+        if: steps.status.outputs.stale == 'true'
+        run: jcm-metal parity --write-lock | tee parity.txt
+        shell: bash -o pipefail {0}
+      - name: Record the jcm code the kernels agree with
+        if: steps.status.outputs.stale == 'true'
+        run: |
+          echo "${{ steps.jcm.outputs.sha }}" > jcm-ref.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Lock: kernels agree with jcm ${{ steps.jcm.outputs.sha }}"
+          git push
+      - name: Report kernels that no longer agree
+        if: failure() && steps.parity.conclusion == 'failure'
+        run: |
+          {
+            echo "jcm \`${{ steps.jcm.outputs.sha }}\` changed code that kernels here copy, and they no longer agree. Until the kernels are updated these processes run as jcm's own code."
+            echo; echo '```'; grep -v '^current' status.txt; echo '```'
+            echo; echo '```'; tail -c 20000 parity.txt; echo '```'
+          } > body.md
+          title="Kernels no longer agree with jcm dev"
+          open=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number')
+          if [ -n "$open" ]; then gh issue comment "$open" --body-file body.md
+          else gh issue create --title "$title" --body-file body.md; fi
