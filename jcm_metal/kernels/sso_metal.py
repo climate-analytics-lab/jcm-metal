@@ -20,13 +20,8 @@ import numpy as np
 from jcm import constants as _c
 from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _SSO_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
 _SSO_POST_CACHE: dict[int, Any] = {}
@@ -44,10 +39,6 @@ inline float safe_denom_f32(float x, float floor_val) {
 """
 
 
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
-
 
 def can_use_sso_metal(
     temperature: Any,
@@ -61,9 +52,7 @@ def can_use_sso_metal(
     dt: Any,
 ) -> bool:
     """Return True when concrete float32 Metal SSO execution is applicable."""
-    if not _MLX_AVAILABLE or jax.default_backend() != "mps":
-        return False
-    if (
+        if (
         isinstance(temperature, jax.core.Tracer)
         or temperature.dtype != jnp.float32
         or temperature.ndim != 2
@@ -492,7 +481,7 @@ def _get_sso_kernel(
         "orog_in",
     ] + (["prev_du", "prev_dv", "prev_dt"] if (pack_d3 and has_prev) else [])
     out_names = ["d3_out", "ws"] if pack_d3 else ["du_out", "dv_out", "dt_out", "ws"]
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"lott_miller_sso_l{nlev}_k{nktopg}_t{ntop}_d{int(pack_d3)}_p{int(has_prev)}",
         input_names=in_names,
         output_names=out_names,

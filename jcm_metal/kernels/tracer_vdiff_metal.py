@@ -13,13 +13,8 @@ from typing import Any
 import jax
 import numpy as np
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[int, Any] = {}
 
@@ -28,10 +23,6 @@ _HEADER = r"""
 using namespace metal;
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _as_f32_mx(x: Any):
@@ -123,7 +114,7 @@ def get_tracer_vdiff_kernel(nlev: int):
             x_next = x_k;
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"tracer_vdiff_l{nlev}",
         input_names=["q_in", "env_in", "params_f", "dims"],
         output_names=["dq_out"],
@@ -157,4 +148,4 @@ def run_tracer_vdiff_metal(q_in: Any, env_in: Any, params_f: Any):
         _as_f32_mx(q_in), _as_f32_mx(env_in), _as_f32_mx(params_f)
     )
     mx.eval(dq_mx)
-    return jax.device_put(np.asarray(dq_mx), jax.devices("mps")[0])
+    return jax.device_put(np.asarray(dq_mx), runtime.device())

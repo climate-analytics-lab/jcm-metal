@@ -18,22 +18,13 @@ from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.tracer_layout import mass_name, number_name
 from jcm.physics.clouds.lohmann_2m.types import HeterogeneousFreezingAerosol
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple, Any] = {}
 _UNPACK_CACHE: dict[bool, Any] = {}
 _HEADER = "#include <metal_stdlib>\nusing namespace metal;\n"
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_unpack_jit(has_cirrus: bool):
@@ -215,7 +206,7 @@ def run_ice_nucleation_mlx(
         cached = None
     if cached is None:
         src, n_out = _build_kernel_source(spec, classes, tr_idx_map)
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"jam_ice_nuc_m{len(spec.modes)}_o{n_out}",
             input_names=[
                 "meta_i",

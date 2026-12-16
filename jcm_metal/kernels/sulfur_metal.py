@@ -19,13 +19,8 @@ import jcm.constants as c
 from jcm.physics.aerosol.jam.chemistry.oxidants import OxidantField
 from jcm.physics.aerosol.jam.gas_species import GAS_SPECIES
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[Any, Any] = {}
 _OX_VMR_CACHE: list[Any] = [None, None]  # [(oh, no3, o3, h2o2), vmr_4_mx]
@@ -79,10 +74,6 @@ _CONV_SO2_H2SO4 = float(
 _LN_DMS_OH_ADD_A = float(math.log(1.7e-42))
 _LN_DMS_OH_ADD_DEN_A = float(math.log(5.5e-31))
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_unpack_ox_jit():
@@ -152,7 +143,7 @@ def _get_ox_vmr_kernel():
             ox_out[2 * ncell + idx] = max(vmr_in[2 * ncell + idx], 0.0f) * n_air;
             ox_out[3 * ncell + idx] = max(vmr_in[3 * ncell + idx], 0.0f) * n_air;
         """
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name="jam_ox_from_vmr",
             input_names=["meta_i", "params_f", "tp_in", "vmr_in"],
             output_names=["ox_out"],
@@ -209,7 +200,7 @@ def _get_ox_proxy_kernel(has_chem: int, has_rad: int):
             in_names.append("o3_in")
         if has_rad:
             in_names.append("cosz_in")
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"jam_ox_proxy_c{has_chem}_r{has_rad}",
             input_names=in_names,
             output_names=["ox_out"],
@@ -257,7 +248,7 @@ def run_oxidants_mlx(
     nlev, ncols = (int(d) for d in temperature.shape)
     ncell = nlev * ncols
 
-    from jcm.physics._mps_staged import jax_to_mx
+    from jcm_metal.loop.staged import jax_to_mx
 
     tp_mx = mlx_ctx.get("tp_mx")
     if tp_mx is None:
@@ -447,7 +438,7 @@ def _get_sulfur_gas_kernel(
             dq_out[3 * ncell + idx] = soag_prod * clamp(p / 1.0e5f, 0.0f, 1.0f);
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"jam_sulfur_gas_n{n_tr}_s{1 if soag_idx >= 0 else 0}",
         input_names=["meta_i", "params_f", "state_tr", "acc_in", "tp_in", "ox_in"],
         output_names=["dq_out"],
@@ -476,7 +467,7 @@ def run_sulfur_gas_mlx(
     if not all(nm in tr_idx_map for nm in ("g_dms", "g_so2", "g_h2so4")):
         return None
 
-    from jcm.physics._mps_staged import accum_tracer_dq_mlx, jax_to_mx
+    from jcm_metal.loop.staged import accum_tracer_dq_mlx, jax_to_mx
 
     n_tr, nlev, ncols = state_tr_mx.shape
     ncell = nlev * ncols
@@ -697,7 +688,7 @@ def _get_aqueous_kernel(
         float so2_rate = -so4_rate * conv_so4_so2;
         {split_body}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"jam_aqueous_s{int(is_simple)}_p{int(has_aq_pair)}",
         input_names=[
             "meta_i",
@@ -769,7 +760,7 @@ def run_aqueous_sulfur_mlx(
         as_num_idx = -1
         cs_num_idx = -1
 
-    from jcm.physics._mps_staged import accum_tracer_dq_mlx, jax_to_mx
+    from jcm_metal.loop.staged import accum_tracer_dq_mlx, jax_to_mx
 
     _, nlev, ncols = state_tr_mx.shape
     ncell = nlev * ncols

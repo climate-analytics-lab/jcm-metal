@@ -25,13 +25,8 @@ from typing import Any
 import jax
 import numpy as np
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple[int, int, int, bool], Any] = {}
 
@@ -101,10 +96,6 @@ inline float uniform_at_f32(uint k0, uint k1, uint idx) {
 }
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _as_mx(arr: Any, dtype: Any = None) -> Any:
@@ -295,7 +286,7 @@ def _get_mcica_kernel(
             tcc_tau_out[c] = float(sum_t) / float(N_TOT);
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"mcica_fused_l{nlev}_lw{n_gpt_lw}_sw{n_gpt_sw}_mr{int(is_max_rand)}",
         input_names=[
             "meta_i",
@@ -357,7 +348,7 @@ def generate_mcica_masks_mlx(
         output_dtypes=[mx.uint8, mx.uint8, mx.float32, mx.float32],
     )
     mx.eval(mask_lw_mx, mask_sw_mx, tcc_mx, tcc_tau_mx)
-    mps_dev = jax.devices("mps")[0]
+    mps_dev = runtime.device()
     tcc_j = jax.device_put(np.array(tcc_mx, copy=False), mps_dev).astype(out_dtype)
     tcc_tau_j = jax.device_put(np.array(tcc_tau_mx, copy=False), mps_dev).astype(out_dtype)
     return mask_lw_mx, mask_sw_mx, tcc_j, tcc_tau_j

@@ -18,13 +18,8 @@ import jax
 import numpy as np
 from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[int, Any] = {}
 
@@ -99,10 +94,6 @@ inline float ham_logtail_f32(float r_dry, float rc, float ln_sig, float mass_fac
 }
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_ham_arg_kernel(n_act: int, n_modes: int, active_indices: tuple[int, ...]):
@@ -352,7 +343,7 @@ def _get_ham_arg_kernel(n_act: int, n_modes: int, active_indices: tuple[int, ...
         cell_out[1 * n_cells + idx] = act_frac;
         cell_out[2 * n_cells + idx] = updraft_mean;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"ham_arg_pdf_k{n_act}_m{n_modes}",
         input_names=["meta_i", "params_f", "mode_consts", "cell_in", "mode_in"],
         output_names=["cell_out", "frac_out"],
@@ -523,7 +514,7 @@ def build_koehler_mode_stack_mlx(
 
             {body}
         """
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"ham_koehler_mode_k{n_act}",
             input_names=["meta_k", "dt_arr", "state_tr", "acc_tr", "jam_in", "cell_in"],
             output_names=["mode_out"],

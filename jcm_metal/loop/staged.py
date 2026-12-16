@@ -32,13 +32,8 @@ from jcm.physics_interface import (
 from jcm.terrain import TerrainData
 from jcm.utils import has_tracer
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 MPS_METAL_TERM_NAMES: frozenset[str] = frozenset({
     "aerosol_carry_seeder",
@@ -213,7 +208,7 @@ def gather_working_tracers_mlx(
             out[tid] = {expr};
         """
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"mps_gather_work_v2_k{k_len}_f{int(floor_zero)}_{ktag}",
             input_names=["meta_i", "dt_arr", "state_tr", "acc_tr"],
             output_names=["out"],
@@ -266,7 +261,7 @@ def accum_tracer_dq_mlx(
             out[tid] = (pos >= 0) ? (base + dq_in[uint(pos) * ncell + c]) : base;
         """
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"mps_accum_dq_v2_n{n_tr}_k{len(idx_tuple)}_{ktag}",
             input_names=["meta_i", "acc_in", "dq_in"],
             output_names=["out"],
@@ -326,7 +321,7 @@ def accum_surface_dq_mlx(
             }}
         """
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"mps_accum_sfc_dq_v2_n{n_tr}_l{nlev}_k{len(idx_tuple)}_{ktag}",
             input_names=["meta_i", "acc_in", "sfc_dq"],
             output_names=["out"],
@@ -367,7 +362,7 @@ def _gather_slices_mlx(src_mx: Any, idx_tuple: tuple[int, ...]) -> Any:
             out[tid] = src_in[uint(IDX_MAP[k]) * ncell + c];
         """
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"mps_gather_slices_v2_k{k_len}_{ktag}",
             input_names=["meta_i", "src_in"],
             output_names=["out"],
@@ -877,7 +872,7 @@ def _run_aerosol_budget_mlx(
             + "\n"
             + "\n".join(store_lines)
         )
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"mps_budget_col_l{nlev}_s{n_sp}",
             input_names=["meta_i", "rho", "dz", "state_tr", "acc_tr"],
             output_names=["mp_out"],
@@ -1358,7 +1353,7 @@ def compute_tendencies_columns_mps(
     """Execute column-vectorized physics via fused JIT blocks + MLX-resident tracers."""
     nlev, nlon, nlat = state.temperature.shape
     ncols = nlon * nlat
-    mps_dev = jax.devices("mps")[0]
+    mps_dev = runtime.device()
 
     dyn_diag: dict[str, Any] = {}
     if prev_physics_data is not None:
@@ -1571,7 +1566,7 @@ def compute_tendencies_columns_mps(
             kind == "metal"
             and getattr(stage[1], "name", "") == "lott_miller_sso"
         ):
-            from jcm.physics.gravity_waves.hines import _hines_metal
+            from jcm_metal.kernels import hines_metal as _hines_metal
 
             p_d3 = mlx_ctx.pop("pending_gwd_d3_mx")
             d3_mx = mx.stack([p_d3[0], p_d3[1], p_d3[2]], axis=0)
@@ -1584,7 +1579,7 @@ def compute_tendencies_columns_mps(
             kind == "metal"
             and getattr(stage[1], "name", "") in _DEFERRED_EMISSION_TERMS
         ):
-            from jcm.physics.aerosol.jam.emissions._emissions_metal import (
+            from jcm_metal.kernels.emissions_metal import (
                 flush_pending_emissions_mlx,
             )
 
@@ -1815,7 +1810,7 @@ def compute_tendencies_columns_mps(
                 mlx_ctx["acc_tr_is_zero"] = False
 
     if mlx_ctx.get("pending_gwd_d3_mx") is not None:
-        from jcm.physics.gravity_waves.hines import _hines_metal
+        from jcm_metal.kernels import hines_metal as _hines_metal
 
         p_d3 = mlx_ctx.pop("pending_gwd_d3_mx")
         d3_mx = mx.stack([p_d3[0], p_d3[1], p_d3[2]], axis=0)
@@ -1825,7 +1820,7 @@ def compute_tendencies_columns_mps(
             acc_u, acc_v, acc_t, d3_j
         )
     if mlx_ctx.get("emi_pending", False):
-        from jcm.physics.aerosol.jam.emissions._emissions_metal import (
+        from jcm_metal.kernels.emissions_metal import (
             flush_pending_emissions_mlx,
         )
 

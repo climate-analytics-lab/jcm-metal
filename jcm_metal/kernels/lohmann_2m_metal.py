@@ -27,13 +27,8 @@ import numpy as np
 import jcm.constants as c
 from ..lohmann_2m_params import AerosolFreeFreezing, CloudParams2M
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple[int, int, int, int, int, int], Any] = {}
 
@@ -289,10 +284,6 @@ inline void xfrzmstr_f32(
 }
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _as_f32_mx(x: Any):
@@ -1624,7 +1615,7 @@ def _get_2m_kernel(
                 ["x_cld", "p_cld", "cdncact_in", "ice_nuc_in", "diag_rho_in"]
             )
             out_names.append("live_3d")
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"lohmann_2m_l{nlev}_c{nic_cirrus}_d{ldyn_cdnc_min}_f{frz_mode}_w{pub_wetdep}_m{mlx_split}",
         input_names=in_names,
         output_names=out_names,
@@ -1772,7 +1763,7 @@ def run_lohmann_2m_metal(
         output_dtypes=[mx.float32, mx.float32],
     )
     mx.eval(out_3d_mx, out_2d_mx)
-    mps_dev = jax.devices("mps")[0]
+    mps_dev = runtime.device()
     return (
         jax.device_put(np.array(out_3d_mx, copy=False), mps_dev),
         jax.device_put(np.array(out_2d_mx, copy=False), mps_dev),

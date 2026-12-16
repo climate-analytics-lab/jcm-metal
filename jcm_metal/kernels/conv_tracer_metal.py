@@ -18,21 +18,12 @@ import jax
 import numpy as np
 from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[Any, Any] = {}
 MAX_NLEV = 128
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_conv_tracer_kernel(nlev: int):
@@ -168,7 +159,7 @@ def _get_conv_tracer_kernel(nlev: int):
         }}
         scav_out[k_tr * ncols + col] = scav_run;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"conv_tracer_v3_l{nlev}",
         input_names=["meta_i", "q", "ledger", "dm", "cloudy", "col_active", "w_csr"],
         output_names=["dq_out", "scav_out"],
@@ -287,7 +278,7 @@ def build_conv_ledger_mlx(
             }}
             col_active_out[col] = any_active;
         """
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"conv_ledger_l{int(nlev)}_c{int(has_csr)}",
             input_names=["meta_i", "params_f", "raw_conv", "rho_in", "dz_in"],
             output_names=["ledger_out", "dm_out", "cloudy_out", "col_active_out"],
@@ -550,7 +541,7 @@ def _get_fused_vdiff_conv_kernels(
             }}
             col_active_out[col] = any_active;
         """
-        setup_kern = mx.fast.metal_kernel(
+        setup_kern = metal_kernel(
             name=f"vdiff_conv_setup_v3_l{int(nlev)}_c{int(has_csr)}_r{int(raw_nch)}",
             input_names=["meta_i", "params_f", "kh_in", "rho_in", "dz_in", "raw_conv"],
             output_names=["vdiff_lu", "ledger_out", "cloudy_out", "col_active_out"],
@@ -722,7 +713,7 @@ def _get_fused_vdiff_conv_kernels(
             scav_out[uint(pos) * ncols + col] = scav_run;
         """
         ktag = abs(hash(sweep_key)) & 0xFFFFF
-        sweep_kern = mx.fast.metal_kernel(
+        sweep_kern = metal_kernel(
             name=f"vdiff_conv_sweep_v5_l{int(nlev)}_n{int(n_tr_all)}_k{len(idx_tuple)}_e{int(has_csr)}_{ktag}",
             input_names=[
                 "meta_i",

@@ -71,13 +71,8 @@ from jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion_types import (
 from jcm.physics_interface import PhysicsTendency
 from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _FWD_KERNEL_CACHE: dict[int, Any] = {}
 _BWD_KERNEL_CACHE: dict[int, Any] = {}
@@ -119,10 +114,6 @@ inline float qsat_ua_f32(
 """
 
 
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
-
 
 def can_use_tte_tke_metal(
     term: Any,
@@ -132,9 +123,7 @@ def can_use_tte_tke_metal(
     terrain: Any,
 ) -> bool:
     """Return True when concrete float32 Metal TTE-TKE execution is applicable."""
-    if not _MLX_AVAILABLE or jax.default_backend() != "mps":
-        return False
-    t = state.temperature
+        t = state.temperature
     if (
         isinstance(t, jax.core.Tracer)
         or t.dtype != jnp.float32
@@ -303,7 +292,7 @@ def _get_fwd_kernel(nlev: int):
         elim_tq_out[1 * ncols + col] = dp3;
         elim_tq_out[2 * ncols + col] = piv_m1_last;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"vdiff_thomas_fwd_l{nlev}",
         input_names=[
             "meta_i",
@@ -432,7 +421,7 @@ def _get_bwd_kernel(nlev: int):
             }}
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"vdiff_thomas_bwd_l{nlev}",
         input_names=[
             "meta_i",
@@ -756,7 +745,7 @@ def _get_closure_mlx_kernel(nlev: int):
         km_kh_out[0 * ncell + c_bot] = 0.0f;
         km_kh_out[1 * ncell + c_bot] = 0.0f;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"vdiff_interior_closure_v2_l{nlev}",
         input_names=[
             "meta_i",
@@ -928,7 +917,7 @@ def _get_fwd_mlx_kernel(nlev: int):
         }}
         (void)piv_m1_last;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"vdiff_thomas_fwd_mlx_v2_l{nlev}",
         input_names=[
             "meta_i",
@@ -1055,7 +1044,7 @@ def _get_bwd_mlx_kernel(nlev: int):
             }}
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"vdiff_thomas_bwd_mlx_v2_l{nlev}",
         input_names=[
             "meta_i",
@@ -2136,7 +2125,7 @@ def _execute_core(
         slim_p,
     )
 
-    from jcm.physics._mps_staged import jax_to_mx
+    from jcm_metal.loop.staged import jax_to_mx
 
     couple_flag = 1 if term.couple_surface else 0
     meta_mx = mx.array([ncols, couple_flag], dtype=mx.int32)
@@ -3159,7 +3148,7 @@ def run_tte_tke_mps_mlx(
     if not can_use_tte_tke_metal(term, vec_state, dyn_diag, forcing, terrain):
         return None
 
-    from jcm.physics._mps_staged import (
+    from jcm_metal.loop.staged import (
         accum_tracer_dq_mlx,
         get_col_diag_mlx,
         jax_to_mx,

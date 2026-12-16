@@ -20,21 +20,12 @@ from typing import Any
 import jax
 import numpy as np
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
 _LUT_CACHE: dict[int, tuple[object, Any, Any, Any, Any, Any]] = {}
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_lut_mx(ham_packed: Any, ham_tables: Any):
@@ -268,7 +259,7 @@ def _get_optics_kernel(n_modes: int, n_sw: int, n_lw: int, n_mass_tr: int):
             lw_aod_out[uint(b) * ncell + c_idx] = min(aod * keep_f, MAX_LAYER_TAU);
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"ham_lut_optics_m{n_modes}_sw{n_sw}_lw{n_lw}_t{n_mass_tr}",
         input_names=[
             "meta_i",

@@ -475,7 +475,7 @@ def _get_cell_interp_kernel(
       {grp_src}
       {scale_src}
   """
-  kern = mx.fast.metal_kernel(
+  kern = metal_kernel(
       name=f"rrtmgp_cell_interp_v2_{int(is_lw)}_{len(vmr_sig)}_{int(has_perm)}",
       input_names=in_names,
       output_names=["cell_ints", "cell_flts"],
@@ -1024,7 +1024,7 @@ def _get_lw_kernel(
   """
 
   ps_tag = abs(hash(prob_specs)) & 0xFFFFF
-  kern = mx.fast.metal_kernel(
+  kern = metal_kernel(
       name=f"rrtmgp_lw_zc_v8_{nz}_{n_gpt}_{n_probs}_{has_mask}_{int(any_cld)}_{int(any_aer)}_{ps_tag}",
       input_names=[
           "nc_arr", "cell_ints", "cell_flts", "gas_tables", "meta_ints",
@@ -1620,7 +1620,7 @@ def _get_sw_kernel(
       }}
   """
   ps_tag = abs(hash(prob_specs)) & 0xFFFFF
-  kern = mx.fast.metal_kernel(
+  kern = metal_kernel(
       name=f"rrtmgp_sw_zc_v8_{nz}_{n_gpt}_{n_probs}_{has_mask}_{int(any_cld)}_{int(any_aer)}_{ps_tag}",
       input_names=[
           "nc_arr", "cell_ints", "cell_flts", "gas_tables", "meta_ints",
@@ -1689,7 +1689,7 @@ def _eval_planck_metal(lkp: Any, t_face_mx: Any, sfc_temp_mx: Any, nz: int, nc: 
             }}
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"rrtmgp_planck_{nz}_{n_bnd}",
         input_names=["meta_p", "t_face", "sfc_t", "totplnk"],
         output_names=["b_face_out", "b_sfc_out"],
@@ -1914,7 +1914,7 @@ def _eval_cloud_by_band_metal(
             cld_out[idx_kbc + 2u * plane] = asy_c;
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"rrtmgp_cld_by_band_{int(is_lw)}_{nz}_{n_bnd}",
         input_names=[
             "meta_cld", "r_liq", "p_liq", "r_ice", "p_ice",
@@ -2208,7 +2208,7 @@ def solve_lw_zc_metal(
   )
   del ws_lw
   mx.eval(flux_tot)
-  mps_dev = jax.devices("mps")[0]
+  mps_dev = runtime.device()
   summed_j = jax.device_put(np.array(flux_tot, copy=False), mps_dev)
   solved_jax = _get_flux_unpack_jit(True, n_probs, out_dtype)(summed_j)
 
@@ -2317,7 +2317,7 @@ def solve_sw_zc_metal(
   is_night_np = bc_np[2] > 0.5
   day_cols_np = np.flatnonzero(~is_night_np).astype(np.int32)
   n_day = int(day_cols_np.size)
-  mps_dev = jax.devices("mps")[0]
+  mps_dev = runtime.device()
   if n_day == 0:
     flux_j = jax.device_put(
         np.zeros((2 * n_probs, nz + 1, nc), dtype=np.float32), mps_dev
@@ -2611,7 +2611,7 @@ def solve_lw_sw_zc_metal(
   )
   del ws_lw
 
-  mps_dev = jax.devices("mps")[0]
+  mps_dev = runtime.device()
   if n_day == 0:
     mx.eval(lw_flux_tot)
     lw_j = jax.device_put(np.array(lw_flux_tot, copy=False), mps_dev)

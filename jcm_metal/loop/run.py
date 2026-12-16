@@ -39,7 +39,7 @@ from jcm.output_selection import (
     make_physics_pruner,
     select_dynamics,
 )
-from jcm.physics._mps_staged import (
+from jcm_metal.loop.staged import (
     compute_tendencies_columns_mps,
     get_needed_state_tr_indices,
     has_mps_metal_terms,
@@ -128,7 +128,7 @@ def can_use_mps_run(
     from flax import nnx
     from jcm.dycore.dinosaur.dycore import SEMI_LAGRANGIAN, DinosaurDycore
     from jcm.model import _ambient_explicit_axis
-    from jcm.physics import _mps_staged
+    from jcm_metal.loop import staged as _mps_staged
     from jcm.physics.physics_term import PhysicsTerm
 
     if (
@@ -861,7 +861,7 @@ def _apply_mlx_out3d_accum(
 
     ice_mx = mean_mx.get("ice_nuc")
     if ice_mx is not None:
-        from jcm.physics.aerosol.jam.ice_nucleation._ice_nuc_metal import (
+        from jcm_metal.kernels.ice_nuc_metal import (
             _get_unpack_jit,
         )
 
@@ -1028,7 +1028,7 @@ def _apply_mlx_out3d_accum(
 
     emi_1d_mx = mean_mx.get("emi_1d")
     if emi_1d_mx is not None:
-        from jcm.physics.aerosol.jam.emissions._emissions_metal import (
+        from jcm_metal.kernels.emissions_metal import (
             EMI_DEFER_KEYS,
         )
 
@@ -1041,7 +1041,7 @@ def _apply_mlx_out3d_accum(
 
     dry_1d_mx = mean_mx.get("dry_1d")
     if dry_1d_mx is not None:
-        from jcm.physics.aerosol.jam.emissions._emissions_metal import (
+        from jcm_metal.kernels.emissions_metal import (
             DRY_DEFER_KEYS,
         )
 
@@ -1054,7 +1054,7 @@ def _apply_mlx_out3d_accum(
 
     wet_1d_mx = mean_mx.get("wet_1d")
     if wet_1d_mx is not None:
-        from jcm.physics.aerosol.jam.emissions._emissions_metal import (
+        from jcm_metal.kernels.emissions_metal import (
             WET_DEFER_KEYS,
         )
 
@@ -1426,8 +1426,8 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
 
     try:
         import mlx.core as mx
-        from jcm.dycore.dinosaur import _sl_metal
-        from jcm.dycore.dinosaur._sl_fast import build_mps_mlx_step_bundle
+        from jcm_metal.dycore import sl_metal as _sl_metal
+        from jcm_metal.dycore.sl_fast import build_mps_mlx_step_bundle
         from jcm.dycore.dinosaur.dycore import SEMI_LAGRANGIAN, DinosaurDycore
         from jcm.dycore.dinosaur.state_bridge import (
             CONDENSATE_TRACERS,
@@ -2056,7 +2056,7 @@ def run_from_state_mps(
         ) = mlx_loop["get_mlx_frame_fns"](
             inner_steps, output_selection, output_averages
         )
-        mps_dev = jax.devices("mps")[0]
+        mps_dev = runtime.device()
 
         def _resolve_sync_tr() -> tuple[int, ...]:
             needed_tr = get_needed_state_tr_indices(model.physics, tracer_keys)

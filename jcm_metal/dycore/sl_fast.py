@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from dinosaur import primitive_equations, semi_lagrangian, spherical_harmonic
-from jcm.dycore.dinosaur import _sl_metal
+from jcm_metal.dycore import sl_metal as _sl_metal
 from jcm.filters import stable_quotient
 from jcm.utils import has_tracer
 
@@ -1430,7 +1430,7 @@ def build_mps_concrete_step_fn(dycore):
             import mlx.core as mx
 
             mx.eval(nodal_fixed_mx)
-            mps_dev = jax.devices("mps")[0]
+            mps_dev = runtime.device()
             nodal_fixed_j = jax.device_put(
                 np.array(nodal_fixed_mx, copy=False), mps_dev
             )

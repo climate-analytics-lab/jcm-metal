@@ -21,13 +21,8 @@ import numpy as np
 from jcm import constants as _c
 from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _HINES_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
 _HINES_POST_CACHE: dict[int, Any] = {}
@@ -119,10 +114,6 @@ inline float hines_integral_slope1_f32(
 """
 
 
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
-
 
 def can_use_hines_metal(
     state: Any,
@@ -131,9 +122,7 @@ def can_use_hines_metal(
     launch_level: int,
 ) -> bool:
     """Return True when concrete float32 Metal Hines execution is applicable."""
-    if not _MLX_AVAILABLE or jax.default_backend() != "mps":
-        return False
-    t = state.temperature
+        t = state.temperature
     if (
         isinstance(t, jax.core.Tracer)
         or t.dtype != jnp.float32
@@ -446,7 +435,7 @@ def _get_hines_kernel(nlev: int, launch_idx: int, smoothing_passes: int):
         }}
         #undef WS
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"hines_gwd_l{nlev}_i{launch_idx}_s{smoothing_passes}",
         input_names=[
             "ncols_arr",

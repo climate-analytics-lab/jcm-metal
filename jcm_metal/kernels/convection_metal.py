@@ -30,13 +30,8 @@ import numpy as np
 import jcm.constants as c
 from .types import ConvectionParameters
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
 
@@ -161,10 +156,6 @@ inline float ham_peff_f32(float lu_pre, float lu_post, float tu, float c_tmelt) 
 }
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _as_f32_mx(x: Any):
@@ -1424,7 +1415,7 @@ def _get_conv_kernel(
         out_i32[1 * ncols + col] = base_final;
         out_i32[2 * ncols + col] = final_ktop;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"tiedtke_conv_l{nlev}_u{use_updraft_cover}_c{conservative_dd}_d{direct_mlx}",
         input_names=in_names,
         output_names=["out_3d", "out_2d", "out_i32", "ws_out"],
@@ -1513,7 +1504,7 @@ def run_tiedtke_convection_metal(
     )
     # Only evaluate the 3 real output buffers (ws_out stays GPU-temporary!).
     mx.eval(out_3d_mx, out_2d_mx, out_i32_mx)
-    mps_dev = jax.devices("mps")[0]
+    mps_dev = runtime.device()
     return (
         jax.device_put(np.array(out_3d_mx, copy=False), mps_dev),
         jax.device_put(np.array(out_2d_mx, copy=False), mps_dev),

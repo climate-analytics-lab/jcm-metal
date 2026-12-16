@@ -29,13 +29,8 @@ import jax
 import numpy as np
 from dinosaur import semi_lagrangian, spherical_harmonic
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _SL_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
 _DEP_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
@@ -94,10 +89,6 @@ def _as_f32_mx(arr: Any) -> Any:
         a = np.ascontiguousarray(a)
     return mx.from_dlpack(a)
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_grid_phi_mx(grid: spherical_harmonic.Grid) -> tuple[Any, float, float]:
@@ -308,7 +299,7 @@ def project_dyn_arrival_mlx(
             proj_out[1 * ncell + int(cell)] = v_d;
             {copy_lines}
         """
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"sl_proj_dyn_v2_n{nh}_k{n_keep_in}_r{int(rotate)}_p{int(has_rot_rate)}_s{int(scale_inv_cos_lat)}",
             input_names=["meta_i", "rot_arr", "basis", "dep_cart", "high_in"],
             output_names=["proj_out"],
@@ -522,7 +513,7 @@ def _get_dep_3d_kernel(nlev: int, nlon: int, nlat: int, iterations: int):
         dep_sig_raw_out[int(cell)] = dsig;
         dep_sig_interp_out[int(cell)] = (use_log_p != 0) ? metal::log(dsig) : dsig;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"dep_3d_{nlev}_{nlon}_{nlat}_it{iterations}",
         input_names=[
             "meta_i",
@@ -835,7 +826,7 @@ def _get_cubic_3d_kernel(nlev: int, nlon: int, nlat: int, ty_dim: int = 8):
         }}
     """
 
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"sl_cubic_3d_v5_{nlev}_{nlon}_{nlat}_t{ty_dim}",
         input_names=[
             "meta_i",
@@ -969,7 +960,7 @@ def _get_bc_kernels(has_w_ref: bool, use_2d_sp: bool = False):
             }}
         }}
     """
-    stats_kern = mx.fast.metal_kernel(
+    stats_kern = metal_kernel(
         name=f"sl_bc_stats_w{int(has_w_ref)}_s{int(use_2d_sp)}",
         input_names=stats_in_names,
         output_names=["part_out"],
@@ -1002,7 +993,7 @@ def _get_bc_kernels(has_w_ref: bool, use_2d_sp: bool = False):
             }
         }
     """
-    apply_kern = mx.fast.metal_kernel(
+    apply_kern = metal_kernel(
         name="sl_bc_apply_v1",
         input_names=["meta_i", "out_high", "out_low", "sign_lam"],
         output_names=["combined_out"],
@@ -1159,7 +1150,7 @@ def _get_glob_cur_kernel(from_bc_pack: bool = False, use_2d_sp: bool = False):
             }}
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"sl_glob_cur_v2_b{int(from_bc_pack)}_s{int(use_2d_sp)}",
         input_names=in_names,
         output_names=["part_cur"],
@@ -1256,7 +1247,7 @@ def apply_global_mass_fixer_mlx(
                 nodal_out[j * NCELL + int(cell)] = v;
             }
         """
-        scale_kern = mx.fast.metal_kernel(
+        scale_kern = metal_kernel(
             name="sl_glob_scale_nodal_v1",
             input_names=["meta_i", "combined_in", "scales"],
             output_names=["nodal_out"],
@@ -1346,7 +1337,7 @@ def advance_x0_nodal_mlx(
             }}
         """
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"sl_adv_x0_v2_n{n_nodal}_s{n_sync}_{ktag}",
             input_names=["meta_i", "dt_arr", "x_raw", "acc_tr", "capped_water"],
             output_names=["x0_stage2", "x0_sync"],
@@ -1461,7 +1452,7 @@ def init_clean_nodal_mlx(
             }}
         """
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"sl_init_clean_v2_l{nlev}_n{n_nodal}_m{int(has_mcp)}_s{n_sync}_{ktag}",
             input_names=["meta_i", "x_raw", "dp_in"],
             output_names=["state_tr_out", "raw_coupled_out", "sync_tr_out"],
@@ -1704,7 +1695,7 @@ def finish_step_nodal_mlx(
             "sync_tr_out",
         ] + (["sum_out"] if has_accum else [])
         ktag = abs(hash(key)) & 0xFFFFF
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=(
                 f"sl_finish_v5_l{nlev}_n{n_nodal}_b{int(from_bc_pack)}_"
                 f"d{int(use_2d_dp)}_g{int(has_glob)}_m{int(has_mcp)}_"
@@ -1880,7 +1871,7 @@ def interp_3d_cubic_metal(
         m_in_jax=m_in_jax,
         m_out_jax=m_out_jax,
     )
-    mps_dev = jax.devices("mps")[0]
+    mps_dev = runtime.device()
     if low_mx is not None:
         mx.eval(high_mx, low_mx)
         return (
@@ -1986,7 +1977,7 @@ def dep_and_interp_3d_metal(
         skip_bc_apply=return_bc_pack,
     )
     del fields_mx, wind_mx, sdot_mx, dep_sig_interp_mx
-    mps_dev = jax.devices("mps")[0]
+    mps_dev = runtime.device()
 
     if return_combined_mx:
         raw_high_for_dyn = high_mx[0] if isinstance(high_mx, tuple) else high_mx

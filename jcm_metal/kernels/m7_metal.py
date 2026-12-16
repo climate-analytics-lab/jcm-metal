@@ -23,13 +23,8 @@ from typing import Any
 import jax
 import numpy as np
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple, Any] = {}
 _KAPPA_TABLE_CACHE: dict[int, tuple[object, Any]] = {}
@@ -315,10 +310,6 @@ inline void decay_with_source_f32(
 }
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_kappa_mx(kappa_flat_jax: Any) -> Any:
@@ -1158,7 +1149,7 @@ def _get_m7_kernel(coag_on: int, cond_on: int, nuc_scheme: int, org_scheme: int)
         tend_out[25 * ncell + c_idx] = (new_h2so4 - h2so4_0) * inv_dt - h2so4_run;
         """
     )
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"m7_step_c{coag_on}_d{cond_on}_n{nuc_scheme}_o{org_scheme}",
         input_names=[
             "meta_i",
@@ -1385,7 +1376,7 @@ def _m7_pbl_1d_mlx(
             if (ihpbld == 0) ihpbld = NLEV;
             ihpbl_out[col] = min(ihpblc, ihpbld);
         """
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"m7_pbl_1d_l{nlev}_v{int(has_vdiff)}_o{int(has_orog)}",
             input_names=in_names,
             output_names=["ihpbl_out"],
@@ -1631,7 +1622,7 @@ def _get_m7_fused_kernel(
         """
     )
     digest = hashlib.md5(repr(key).encode()).hexdigest()[:10]
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"m7_fused_{digest}",
         input_names=in_names,
         output_names=["acc_out", "jam_out"],
@@ -1850,7 +1841,7 @@ def run_m7_step_mlx(
         ],
         dtype=mx.int32,
     )
-    from jcm.physics._mps_staged import jax_to_mx
+    from jcm_metal.loop.staged import jax_to_mx
 
     params_mx = jax_to_mx(params_f)
     spec_mx = mx.array(spec_props_np)

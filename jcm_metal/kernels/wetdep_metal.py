@@ -34,13 +34,8 @@ from jcm.physics.aerosol.jam.wetdep.incloud_impaction_tables import (
 )
 from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 # The re-evaporation flux floor [kg/m²/s] below which a level re-injects
 # nothing. It must equal ``wetdep_term._FLUX_FLOOR`` (pinned by
@@ -254,10 +249,6 @@ inline float interp2d_table_f32(
 }
 """
 
-
-def is_available() -> bool:
-    """Return True when the MLX Metal runtime is available."""
-    return _MLX_AVAILABLE
 
 
 def _get_static_tables_mx():
@@ -707,7 +698,7 @@ def _get_wetdep_fused_col_kernel(
 
         {dep_writes_src}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"wetdep_fused_col_m{n_modes}_k{k_tot}_l{nlev}",
         input_names=[
             "meta_i",
@@ -905,7 +896,7 @@ def build_wetdep_cell_env_mlx(
             cell_env[21 * ncell + idx] = cf_tot;
             cell_env[22 * ncell + idx] = 0.0f;
         """
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"wetdep_build_env_s{scheme_id}_i{imp_mode}_c{has_rate_conv_ic}",
             input_names=[
                 "meta_i",
@@ -1159,7 +1150,7 @@ def build_wetdep_cell_env_direct_mlx(
             in_names.append("cdncact_in")
         if has_conv:
             in_names.extend(["conv_out3d", "conv_ktype"])
-        kern = mx.fast.metal_kernel(
+        kern = metal_kernel(
             name=f"wetdep_env_direct_l{int(nlev)}_s{int(scheme_id)}_i{int(imp_mode)}_c{int(has_conv)}_r{int(has_rate_conv_ic)}",
             input_names=in_names,
             output_names=["cell_env"],
@@ -1541,7 +1532,7 @@ def _get_wetdep_slots_state_kernel(n_modes: int):
             }}
         }}
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"wetdep_slots_state_v2_m{n_modes}",
         input_names=[
             "meta_i",
@@ -1659,7 +1650,7 @@ def _get_wetdep_reinject_accum_kernel(
         dep_flux_out[uint(pos) * ncols + col] = dep_acc;
     """
     ktag = abs(hash(key)) & 0xFFFFF
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"wetdep_reinject_accum_v3_l{int(nlev)}_n{int(n_tr_all)}_k{len(mps_idx)}_{ktag}",
         input_names=["meta_i", "params_f", "state_tr", "acc_in", "slot_rates", "cell_env"],
         output_names=["acc_out", "dep_flux_out"],

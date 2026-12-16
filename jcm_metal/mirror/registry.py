@@ -9,7 +9,8 @@ wrote it:
 2. the mirror says it supports the term's configuration;
 3. the jcm code it copies is what it was last compared with
    (:mod:`~jcm_metal.mirror.lock`);
-4. the parameters it was found not to read have the values it was compared at.
+4. the parameters it was found not to read have the values it was compared at;
+5. the mirrors whose output it takes over directly are in use too.
 """
 
 from __future__ import annotations
@@ -38,6 +39,9 @@ class TermMirror:
     reference: ClassVar[str]
     #: Name in the lock file and in logs; set by :meth:`Registry.register`.
     name: ClassVar[str]
+    #: Names of mirrors whose results this one reads in their own layout, which
+    #: the jcm term would not have produced.
+    needs: ClassVar[tuple[str, ...]] = ()
 
     def __init__(self, term: Any) -> None:
         self.term = term
@@ -152,7 +156,7 @@ class Registry:
         return cached[key]
 
     def _select(self, physics: Any, disabled: frozenset[str]) -> Selection:
-        mirrors: dict[int, TermMirror] = {}
+        chosen: dict[str, tuple[type[TermMirror], Any]] = {}
         skipped: dict[str, str] = {}
         for term in physics.terms:
             cls = self.for_term(term)
@@ -168,14 +172,28 @@ class Registry:
                 continue
             use, stale = self.usable(cls.name)
             if stale is not None:
-                self._report(logging.WARNING, cls.name, stale)
+                self._report(logging.WARNING, cls.name, stale, used=use)
             if use:
-                mirrors[id(term)] = cls(term)
+                chosen[cls.name] = (cls, term)
             else:
                 skipped[cls.name] = stale
-        return Selection(mirrors, skipped)
+        # Leaving one out can leave out another that needs it, so repeat until
+        # nothing changes.
+        while missing := {
+                name: next(n for n in cls.needs if n not in chosen)
+                for name, (cls, _) in chosen.items()
+                if any(n not in chosen for n in cls.needs)}:
+            for name, needed in missing.items():
+                del chosen[name]
+                skipped[name] = f"it needs {needed}, which is not in use"
+                self._report(logging.INFO, name, skipped[name])
+        return Selection({id(term): cls(term) for cls, term in chosen.values()},
+                         skipped)
 
-    def _report(self, level: int, name: str, reason: str) -> None:
+    def _report(self, level: int, name: str, reason: str,
+                used: bool = False) -> None:
         if name not in self._reported:
             self._reported.add(name)
-            logger.log(level, "%s runs as jcm's own code: %s", name, reason)
+            logger.log(level, "%s %s: %s", name,
+                       "is used although" if used else "runs as jcm's own code",
+                       reason)

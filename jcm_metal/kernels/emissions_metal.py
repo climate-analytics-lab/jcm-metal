@@ -75,13 +75,8 @@ from jcm.physics.surface.slim.slim_term import (
     SNOW_COVER_SWE,
 )
 
-try:
-    import mlx.core as mx
-
-    _MLX_AVAILABLE = bool(mx.metal.is_available())
-except Exception:  # noqa: BLE001
-    mx = None  # type: ignore[assignment]
-    _MLX_AVAILABLE = False
+from jcm_metal import runtime
+from jcm_metal.runtime import metal_kernel, mx
 
 _HEADER = "#include <metal_stdlib>\nusing namespace metal;\n"
 _CMH_TO_MS = 0.01 / 3600.0
@@ -175,7 +170,7 @@ def _get_wind_10m_mlx(
     cached = mlx_ctx.get("_emi_wind10m")
     if cached is not None:
         return cached
-    from jcm.physics._mps_staged import jax_to_mx
+    from jcm_metal.loop.staged import jax_to_mx
 
     uv_mx = mlx_ctx.get("uv_wind_mx")
     if uv_mx is None:
@@ -663,7 +658,7 @@ def _slim_dust_gates_mlx(
     orostd_raw = getattr(terrain, "orostd", None) if terrain is not None else None
     orostd_mx = _col_1d_mx("slim_oro", orostd_raw, ncols, 0.0)
 
-    from jcm.physics._mps_staged import jax_to_mx
+    from jcm_metal.loop.staged import jax_to_mx
 
     t0_mx = jax_to_mx(slim.soil_temperature).reshape(-1, ncols)[0]
     unset = t0_mx <= 0.0
@@ -863,7 +858,7 @@ def _get_dust_saltation_kern(fecan: bool, fixed_num: bool, use_z0_map: bool):
         out_buf[5u * ncols + col] = wet_v;
         out_buf[6u * ncols + col] = gate_v;
     """
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"jam_dust_salt_f{int(fecan)}_n{int(fixed_num)}_z{int(use_z0_map)}",
         input_names=in_names,
         output_names=["out_buf"],
@@ -1090,7 +1085,7 @@ def run_anthropogenic_emissions_mlx(
                     f"ant_{valid_ch[0]}", valid_jax[0], ncols, 0.0
                 )
             else:
-                from jcm.physics._mps_staged import jax_to_mx
+                from jcm_metal.loop.staged import jax_to_mx
 
                 stk_j = _get_stack_1d_jit(len(valid_jax))(tuple(valid_jax))
                 stk_mx = jax_to_mx(stk_j)
@@ -1405,7 +1400,7 @@ def run_volcanic_emissions_mlx(
     mps_dev: Any,
 ):
     """Compute volcanic degassing + active daily eruptions on compact unique columns."""
-    from jcm.physics._mps_staged import get_col_diag_mlx
+    from jcm_metal.loop.staged import get_col_diag_mlx
 
     if mlx_ctx.get("_emi_volc_pack") is not None:
         acc_tr_mx, dyn_diag = flush_pending_emissions_mlx(
@@ -1724,7 +1719,7 @@ def _get_flush_emissions_kern(
     lines.append("}")
     src = "\n".join(lines)
     digest = hashlib.md5(repr(key).encode()).hexdigest()[:12]
-    kern = mx.fast.metal_kernel(
+    kern = metal_kernel(
         name=f"jam_flush_emi_{digest}",
         input_names=in_names,
         output_names=["acc_out"],
@@ -1743,7 +1738,7 @@ def flush_pending_emissions_mlx(
     mps_dev: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """Flush all queued MLX emission tendencies and 1-D diagnostics in one pass."""
-    from jcm.physics._mps_staged import get_col_diag_mlx
+    from jcm_metal.loop.staged import get_col_diag_mlx
 
     if not mlx_ctx.pop("emi_pending", False):
         return acc_tr_mx, dyn_diag
