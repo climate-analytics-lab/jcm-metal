@@ -1,0 +1,181 @@
+"""Which mirror stands for which jcm term, and when it may be used.
+
+A mirror is registered for one jcm class by that class's import path. It is
+used for a term only if all of these hold, and otherwise the term runs as jcm
+wrote it:
+
+1. the term is an instance of exactly that class, since a subclass may override
+   anything;
+2. the mirror says it supports the term's configuration;
+3. the jcm code it copies is what it was last compared with
+   (:mod:`~jcm_metal.mirror.lock`);
+4. the parameters it was found not to read have the values it was compared at.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import weakref
+from typing import Any, ClassVar, Iterable
+
+import jax
+import numpy as np
+
+from jcm_metal.mirror import lock as lock_module
+
+logger = logging.getLogger(__name__)
+
+
+class TermMirror:
+    """A second implementation of one jcm ``PhysicsTerm`` class.
+
+    One instance is made per term and model, so an instance is the place for
+    compiled kernels, tables and anything else derived from ``self.term``.
+    """
+
+    #: ``"module:Class"`` of the term this stands for.
+    reference: ClassVar[str]
+    #: Name in the lock file and in logs; set by :meth:`Registry.register`.
+    name: ClassVar[str]
+
+    def __init__(self, term: Any) -> None:
+        self.term = term
+
+    @classmethod
+    def unsupported(cls, term: Any) -> str | None:
+        """Return why ``term``'s configuration is not covered, else ``None``."""
+        return None
+
+
+def parameter_values(term: Any) -> dict[str, Any]:
+    """Return ``term``'s numeric parameters as ``path: value``.
+
+    Parameters are the leaves of the term's ``nnx.Param`` attributes, the same
+    set jcm differentiates with respect to.
+    """
+    from flax import nnx
+
+    values = {}
+    state = nnx.state(term, nnx.Param)
+    for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]:
+        name = "".join(str(getattr(k, "key", None) or getattr(k, "name", None)
+                           or getattr(k, "idx", k)).join((".", ""))
+                       for k in path).lstrip(".")
+        values[name.removesuffix(".value")] = np.asarray(leaf)
+    return values
+
+
+@dataclasses.dataclass(frozen=True)
+class Selection:
+    """The mirrors in use for one physics object."""
+
+    mirrors: dict[int, TermMirror]
+    #: Why each registered mirror whose term is present is not in use.
+    skipped: dict[str, str]
+
+    def get(self, term: Any) -> TermMirror | None:
+        """Return the mirror standing in for ``term``, if any."""
+        return self.mirrors.get(id(term))
+
+    @property
+    def term_names(self) -> frozenset[str]:
+        """The names of the terms that run as mirrors."""
+        return frozenset(m.term.name for m in self.mirrors.values())
+
+
+class Registry:
+    """The mirrors of one package."""
+
+    def __init__(self, lock: lock_module.Lock, stale_variable: str) -> None:
+        self.lock = lock
+        self.stale_variable = stale_variable
+        self.mirrors: dict[str, type[TermMirror]] = {}
+        self._selections: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._reported: set[str] = set()
+
+    def register(self, cls: type[TermMirror]) -> type[TermMirror]:
+        """Class decorator: use ``cls`` for the jcm class it names."""
+        if cls.reference in self.mirrors:
+            raise ValueError(f"{cls.reference} already has a mirror: "
+                             f"{self.mirrors[cls.reference].__name__}")
+        cls.name = cls.reference.partition(":")[2]
+        self.mirrors[cls.reference] = cls
+        return cls
+
+    def for_term(self, term: Any) -> type[TermMirror] | None:
+        """Return the mirror registered for exactly ``term``'s class."""
+        kind = type(term)
+        return self.mirrors.get(f"{kind.__module__}:{kind.__qualname__}")
+
+    def stale_reason(self, name: str) -> str | None:
+        """Return how ``name``'s reference differs from its lock entry."""
+        changed = self.lock.changed(name)
+        if changed is None:
+            return "it has never been compared with jcm"
+        if changed:
+            shown = ", ".join(changed[:4])
+            more = f" and {len(changed) - 4} more" if len(changed) > 4 else ""
+            return f"jcm changed since they were compared: {shown}{more}"
+        return None
+
+    def _pinned_reason(self, name: str, term: Any) -> str | None:
+        pinned = self.lock.entries.get(name, {}).get("pinned", {})
+        if not pinned:
+            return None
+        values = parameter_values(term)
+        for key, locked in pinned.items():
+            if key in values and not np.array_equal(
+                    np.asarray(values[key], np.float32),
+                    np.asarray(locked, np.float32)):
+                return f"it does not read {key}, which differs from {locked}"
+        return None
+
+    def usable(self, name: str) -> tuple[bool, str | None]:
+        """Apply the stale policy: ``(use it, what to tell the user)``."""
+        reason = self.stale_reason(name)
+        if reason is None:
+            return True, None
+        return (lock_module.policy(self.stale_variable) == lock_module.WARN,
+                reason)
+
+    def select(self, physics: Any, disabled: Iterable[str] = ()) -> Selection:
+        """Return the mirrors to use for ``physics``, decided once per object.
+
+        ``disabled`` names mirrors to leave out, which is how the parity check
+        isolates one of them.
+        """
+        key = frozenset(disabled)
+        cached = self._selections.setdefault(physics, {})
+        if key not in cached:
+            cached[key] = self._select(physics, key)
+        return cached[key]
+
+    def _select(self, physics: Any, disabled: frozenset[str]) -> Selection:
+        mirrors: dict[int, TermMirror] = {}
+        skipped: dict[str, str] = {}
+        for term in physics.terms:
+            cls = self.for_term(term)
+            if cls is None:
+                continue
+            if cls.name in disabled:
+                skipped[cls.name] = "disabled"
+                continue
+            reason = cls.unsupported(term) or self._pinned_reason(cls.name, term)
+            if reason is not None:
+                skipped[cls.name] = reason
+                self._report(logging.INFO, cls.name, reason)
+                continue
+            use, stale = self.usable(cls.name)
+            if stale is not None:
+                self._report(logging.WARNING, cls.name, stale)
+            if use:
+                mirrors[id(term)] = cls(term)
+            else:
+                skipped[cls.name] = stale
+        return Selection(mirrors, skipped)
+
+    def _report(self, level: int, name: str, reason: str) -> None:
+        if name not in self._reported:
+            self._reported.add(name)
+            logger.log(level, "%s runs as jcm's own code: %s", name, reason)

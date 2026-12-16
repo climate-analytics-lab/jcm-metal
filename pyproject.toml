@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jcm-metal"
+version = "0.1.0.dev0"
+description = "Apple Metal run loop and physics kernels for the jcm climate model"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "jcm[m7]",
+    "mlx>=0.31",
+    # The JAX backend for Apple GPUs. Elsewhere the package installs without it
+    # and the kernels run in the CPU emulator (jcm_metal.emulator).
+    "jax-mps; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "pytest-xdist", "ruff==0.15.17", "mlx-cpu>=0.31; sys_platform == 'linux'"]
+
+[project.entry-points."jcm.run_backends"]
+metal = "jcm_metal.backend:BACKEND"
+
+[project.scripts]
+jcm-metal = "jcm_metal.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["jcm_metal*"]
+
+[tool.setuptools.package-data]
+jcm_metal = ["reference.lock.json", "emulator/*.h"]
+
+[tool.ruff.lint]
+extend-select = ["D"]
+ignore = ["D100", "D101", "D102", "D103", "D104", "D105", "D107", "D203", "D213", "D205", "D400", "D401", "D415"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: needs a compiled physics step (minutes)"]
