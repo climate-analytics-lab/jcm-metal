@@ -190,22 +190,13 @@ def release_compiled_code() -> None:
 
 
 def _window_result(model: Any, returned: tuple) -> dict[str, Any]:
-    """Return what a loop returned by name, without the carry's bookkeeping.
-
-    The averages of keys that only serve the next step never reach an output
-    file, and this package's loop does not form them.
-    """
-    from jcm.physics.composable_physics import ComposablePhysics
-
+    """Return what a loop returned by name: state, carry and what would be written."""
     dynamics, carry, _, step, predictions, _, _ = returned
-    output = {key: value for key, value in predictions.physics.items()
-              if not key.startswith("_")
-              and key not in ComposablePhysics._EXCLUDED_OUTPUT_KEYS}
     return jax.device_get({
         # On the grid, where an error has a place.
         "state": model.dycore.to_physics_state(dynamics),
         "carry": carry, "step": step, "mean_state": predictions.dynamics,
-        "mean": output})
+        "mean": model.physics.data_struct_to_dict(predictions.physics)})
 
 
 def references(world: Any) -> dict[str, dict[str, str]]:

@@ -395,11 +395,18 @@ def _get_flush_emissions_kern(
     ]
 
     if n_prof > 0:
+        # Weights are normalised in the log domain, as the jcm term does: the
+        # column maximum of the exponent is subtracted, so the normaliser is at
+        # least the thickness of the level nearest the injection height even
+        # where the plain Gaussian underflows towards zero (high terrain). The
+        # nearest level takes all the mass only when the plain sum is exactly
+        # zero.
         for s in range(n_prof):
             lines.append(
                 f"float h_{s} = prof_hs[{2 * s}]; "
                 f"float inv_sig_{s} = prof_hs[{2 * s + 1}]; "
-                f"float tot_{s} = 0.0f; float bdiff_{s} = 1.0e38f; int blev_{s} = 0;"
+                f"float plain_{s} = 0.0f; float emax_{s} = -1.0e38f; "
+                f"float bdiff_{s} = 1.0e38f; int blev_{s} = 0;"
             )
         lines.append("for (int lev = 0; lev < NLEV; ++lev) {")
         lines.append("    uint cell = uint(lev) * ncols + col;")
@@ -411,12 +418,24 @@ def _get_flush_emissions_kern(
                 f"    if (df_{s} < bdiff_{s}) {{ bdiff_{s} = df_{s}; blev_{s} = lev; }}"
             )
             lines.append(f"    float zs_{s} = (hf - h_{s}) * inv_sig_{s};")
-            lines.append(f"    tot_{s} += exp(-0.5f * zs_{s} * zs_{s}) * dzk;")
+            lines.append(f"    float ex_{s} = -0.5f * zs_{s} * zs_{s};")
+            lines.append(f"    emax_{s} = fmax(emax_{s}, ex_{s});")
+            lines.append(f"    plain_{s} += exp(ex_{s}) * dzk;")
         lines.append("}")
         for s in range(n_prof):
+            lines.append(f"float tot_{s} = 0.0f;")
+        lines.append("for (int lev = 0; lev < NLEV; ++lev) {")
+        lines.append("    uint cell = uint(lev) * ncols + col;")
+        lines.append("    float hf = height_full[cell];")
+        lines.append("    float dzk = dz[cell];")
+        for s in range(n_prof):
+            lines.append(f"    float zs_{s} = (hf - h_{s}) * inv_sig_{s};")
             lines.append(
-                f"float inv_tot_{s} = (tot_{s} > 0.0f) ? (1.0f / tot_{s}) : 0.0f;"
+                f"    tot_{s} += exp(-0.5f * zs_{s} * zs_{s} - emax_{s}) * dzk;"
             )
+        lines.append("}")
+        for s in range(n_prof):
+            lines.append(f"float inv_tot_{s} = 1.0f / tot_{s};")
 
     if has_volc:
         lines.append("int vslot = volc_slot[col];")
@@ -431,8 +450,8 @@ def _get_flush_emissions_kern(
         for s in range(n_prof):
             lines.append(f"    float zs_{s} = (hf - h_{s}) * inv_sig_{s};")
             lines.append(
-                f"    float w_{s} = (tot_{s} > 0.0f) "
-                f"? (exp(-0.5f * zs_{s} * zs_{s}) * dzk * inv_tot_{s}) "
+                f"    float w_{s} = (plain_{s} > 0.0f) "
+                f"? (exp(-0.5f * zs_{s} * zs_{s} - emax_{s}) * dzk * inv_tot_{s}) "
                 f": ((lev == blev_{s}) ? 1.0f : 0.0f);"
             )
     if has_volc:

@@ -51,6 +51,7 @@ A mirror is used for a term only if
 | jcm's run loop or dynamics change | the loop has a fingerprint too; the backend declines |
 | a jcm term starts to read a field the GPU kept back | fingerprints of the terms the loop makes assumptions about |
 | a kernel was wrong from the start | the parity check, on every push |
+| the same kernel, but only when another has stepped aside | the parity check without each kernel in turn |
 
 **Fingerprints.** Nobody lists what a kernel copies. The parity check traces jcm's model step and
 records which functions of jcm, jax-rrtmgp, m7-jax and dinosaur run inside each term, and hashes
@@ -75,7 +76,15 @@ checked out from source. `JCM_METAL_STALE=warn` overrides it for development.
 `jcm_metal.emulator` compiles each kernel's own source as C++ and runs the thread grid on a CPU,
 with fibers for threadgroup barriers. JAX and MLX both run on the CPU too, so what is compared is
 the real loop with its real hand-offs. Each kernel runs by itself with the others as JAX, then all
-together.
+together, for one physics step and for a dozen steps of the run loop.
+
+**What counts as agreeing is measured.** The physics is full of thresholds, and rounding tips
+some: disturb the inputs of jcm's own step in the last digit and hundreds of columns change in the
+third digit, a few altogether. A tolerance wide enough for that would hide a wrong coefficient. So
+jcm's step is repeated with disturbed inputs, and a kernel passes if no more columns stray than do
+then, and if the *mean* difference, in which rounding cancels, is as small as it is then: about
+1e-6 of the field. That catches a coefficient wrong in the fifth digit. A field that has to differ is
+declared on the mirror, with the reason (`not_compared`, `accepted_bias`), and the lock repeats it.
 
 **jcm's development branch is checked nightly.** If a fingerprint changed and parity still holds,
 the lock is refreshed. If not, an issue says which kernel, which functions and which fields.
