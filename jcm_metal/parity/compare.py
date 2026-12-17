@@ -104,8 +104,9 @@ class Noise:
     """What rounding alone does to a result, from disturbed runs of jcm."""
 
     def __init__(self, reference: Any, disturbed: Sequence[Any],
-                 grid: tuple[int, int]) -> None:
-        self.grid = grid
+                 grid: tuple[int, int], *, margin: float = MARGIN,
+                 least_bias: float = BIAS) -> None:
+        self.grid, self.margin, self.least_bias = grid, margin, least_bias
         self.reference = named(reference)
         runs = [named(run) for run in disturbed]
         self.reach: dict[str, np.ndarray] = {}
@@ -140,10 +141,9 @@ class Noise:
             far = np.where(furthest > 0, furthest / rms, 0.0)
         return far, off, np.abs(want).sum()
 
-    @staticmethod
-    def _judge(difference, reach: np.ndarray) -> tuple[int, float]:
+    def _judge(self, difference, reach: np.ndarray) -> tuple[int, float]:
         far, off, size = difference
-        stray = far > np.maximum(TOLERANCE, MARGIN * reach)
+        stray = far > np.maximum(TOLERANCE, self.margin * reach)
         bias = abs(off[~stray].sum())
         return int(stray.sum()), float(bias / size) if size else 0.0
 
@@ -168,7 +168,10 @@ class Noise:
             elif want.dtype.kind not in "biuf":
                 if not np.array_equal(want, got):
                     fields.append(Field(name, problem=f"{got}, not {want}"))
-            elif name in self.reach:
+            elif name not in self.reach:
+                fields.append(Field(
+                    name, problem="no reference: rounding moves jcm's NaN or inf"))
+            else:
                 difference = self._difference(want, got)
                 if difference is None:
                     fields.append(Field(name, problem="NaN or inf in other places"))
@@ -176,7 +179,7 @@ class Noise:
                 stray, bias = self._judge(difference, self.reach[name])
                 fields.append(Field(
                     name, stray, int(SPARE * len(difference[0])) + 2 * self.stray[name],
-                    bias, max(BIAS, MARGIN * self.bias[name],
+                    bias, max(self.least_bias, self.margin * self.bias[name],
                               *(limit for pattern, limit in accepted_bias.items()
                                 if fnmatch.fnmatch(name, pattern)))))
         return sorted(fields, key=lambda f: -f.severity)

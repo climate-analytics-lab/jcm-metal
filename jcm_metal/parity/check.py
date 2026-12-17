@@ -42,6 +42,11 @@ WINDOW = {"save_interval": "72 minutes", "total_time": "144 minutes"}
 #: round differently at every operation in between.
 DISTURBED, UNITS = 4, 4
 
+#: Limits for the window, where rounding has a dozen steps to grow and four runs
+#: sample it poorly: between two runs with no kernel but the dynamics, the mean
+#: difference of some fields is seven times that of the disturbed runs.
+WINDOW_MARGIN, WINDOW_BIAS = 10.0, 1e-4
+
 
 class Reference:
     """One physics step of the world and jcm's own result for it."""
@@ -76,7 +81,8 @@ class Reference:
 
         self.noise = self._noise(run_jcm, self.inputs["state"])
 
-    def _noise(self, run: Callable[[Any], Any], state: Any) -> Noise:
+    def _noise(self, run: Callable[[Any], Any], state: Any,
+               **limits: float) -> Noise:
         rng = np.random.default_rng(0)
 
         def disturb(x):
@@ -89,7 +95,7 @@ class Reference:
         host = jax.device_get(state)
         return Noise(run(state), [run(jax.tree.map(disturb, host))
                                   for _ in range(DISTURBED)],
-                     self.world.model.coords.horizontal.nodal_shape)
+                     self.world.model.coords.horizontal.nodal_shape, **limits)
 
     def with_needs(self, names: Iterable[str]) -> set[str]:
         """Return ``names`` and every mirror they need, directly or not."""
@@ -154,7 +160,8 @@ class Reference:
                      as_run: bool = False) -> list[Field]:
         """Compare a window of steps of the run loop with jcm's.
 
-        This is what sees a result handed from one step to the next.
+        This is what sees a result handed from one step to the next. Rounding
+        grows over the steps, so it is a coarser check than :meth:`check`.
         """
         from jcm.model import Model
 
@@ -167,7 +174,9 @@ class Reference:
                 return _window_result(
                     model, Model._run_from_state(model, *request.run_args()))
 
-            self._window = self._noise(run_jcm, self.request.initial_state)
+            self._window = self._noise(
+                run_jcm, self.request.initial_state,
+                margin=WINDOW_MARGIN, least_bias=WINDOW_BIAS)
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(
                 _window_result(model, run.run(model, self.request)),

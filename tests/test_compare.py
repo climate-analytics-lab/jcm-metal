@@ -79,3 +79,21 @@ def test_other_differences_are_named(world, change, said):
     result = _plume(x)
     change(result)
     assert said in _worst(noise, result).problem
+
+
+def test_a_field_that_cannot_be_judged_is_reported():
+    field = np.ones((4, *GRID), np.float32)
+    moved = field.copy()
+    moved[0, 0, 0] = np.nan
+    noise = Noise({"f": field}, [{"f": moved}, {"f": field}], GRID)
+    assert "no reference" in _worst(noise, {"f": field}).problem
+
+
+def test_wider_limits_accept_more(world):
+    x, _, disturbed = world
+    runs = [_plume(disturbed()) for _ in range(4)]
+    wrong = _plume(x)
+    wrong["smooth"] = wrong["smooth"] * np.float32(1 + 5e-5)
+    assert _worst(Noise(_plume(x), runs, GRID), wrong).severity > 1
+    wide = Noise(_plume(x), runs, GRID, margin=10.0, least_bias=1e-4)
+    assert _worst(wide, wrong).severity <= 1

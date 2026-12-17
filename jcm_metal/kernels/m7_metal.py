@@ -540,11 +540,12 @@ def _m7_core_body() -> str:
             if (NUC_SCHEME == 1) {{
                 vehkamaeki_f32(temp, rh, clear_gas, snrate, sns);
             }} else if (NUC_SCHEME == 2) {{
-                int kl_nt = meta_i[9];
-                int kl_nr = meta_i[10];
-                int kl_nh = meta_i[11];
-                int kl_ni = meta_i[12];
-                int kl_nc = meta_i[13];
+                // meta_i holds the five table lengths after ncell, ncols, the four kappa dims, coag, cond, nuc and org.
+                int kl_nt = meta_i[10];
+                int kl_nr = meta_i[11];
+                int kl_nh = meta_i[12];
+                int kl_ni = meta_i[13];
+                int kl_nc = meta_i[14];
                 const device float* ax_t = kl_axes;
                 const device float* ax_r = ax_t + kl_nt;
                 const device float* ax_h = ax_r + kl_nr;
