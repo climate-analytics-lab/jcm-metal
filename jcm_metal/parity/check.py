@@ -18,7 +18,7 @@ copy, so they are recorded from the same trace.
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import jax
 import numpy as np
@@ -26,86 +26,19 @@ import numpy as np
 from jcm_metal.loop import staged
 from jcm_metal.mirror import fingerprint
 from jcm_metal.mirrors import DYNAMICS, REGISTRY, RUN_LOOP, load_all
+from jcm_metal.parity.compare import Field, Noise
 
 #: Packages whose code this one copies.
 PACKAGES = ("jcm", "rrtmgp", "m7_jax", "dinosaur")
 
-#: Largest accepted relative RMS difference of any field. Both sides are float32
-#: and add the same terms in different orders.
-TOLERANCE = 1e-4
-
-#: The same for a window of steps, over which rounding differences grow.
-WINDOW_TOLERANCE = 1e-3
-
 #: The window: two means of six steps, which contain two radiation solves.
 WINDOW = {"save_interval": "72 minutes", "total_time": "144 minutes"}
 
-#: A field may also differ by this many times what it differs by with no mirror in
-#: use. That is the rounding of jcm's own code, compiled in other pieces, where a
-#: threshold amplifies it.
-NOISE_FACTOR = 3.0
-
-
-@dataclasses.dataclass(frozen=True)
-class Field:
-    """How one output field compares."""
-
-    name: str
-    error: float  # RMS difference over the reference's RMS
-    largest: float  # largest difference over the reference's largest value
-
-    def __str__(self) -> str:
-        return f"{self.name:60s} rms {self.error:.1e}  max {self.largest:.1e}"
-
-
-def _named(tree: Any) -> Any:
-    """Return ``tree`` as nested dicts, so that every leaf's path has names."""
-    if dataclasses.is_dataclass(tree) and not isinstance(tree, type):
-        return {f.name: _named(getattr(tree, f.name))
-                for f in dataclasses.fields(tree)}
-    if hasattr(tree, "_asdict"):
-        return _named(tree._asdict())
-    if isinstance(tree, dict):
-        return {key: _named(value) for key, value in tree.items()}
-    if isinstance(tree, (tuple, list)):
-        return {str(i): _named(value) for i, value in enumerate(tree)}
-    return tree
-
-
-def compare(reference: Any, candidate: Any) -> list[Field]:
-    """Compare two pytrees leaf by leaf; the fields that differ, worst first."""
-    def leaves(tree):
-        return {jax.tree_util.keystr(path, simple=True, separator="."): leaf
-                for path, leaf in
-                jax.tree_util.tree_flatten_with_path(_named(tree))[0]}
-
-    found = leaves(candidate)
-    fields = []
-    for name, want in leaves(reference).items():
-        if name not in found:
-            fields.append(Field(f"{name} (missing)", np.inf, np.inf))
-            continue
-        a, b = np.asarray(want), np.asarray(found[name])
-        if a.shape != b.shape:
-            fields.append(Field(f"{name} ({b.shape}, not {a.shape})", np.inf, np.inf))
-            continue
-        if a.dtype.kind not in "biuf":
-            if not np.array_equal(a, b):
-                fields.append(Field(f"{name} ({b}, not {a})", np.inf, np.inf))
-            continue
-        a, b = a.astype(np.float64), b.astype(np.float64)
-        finite = np.isfinite(a)
-        if not np.array_equal(finite, np.isfinite(b)):
-            fields.append(Field(f"{name} (NaN or inf in other places)", np.inf, np.inf))
-            continue
-        difference = np.abs(np.where(finite, a, 0) - np.where(finite, b, 0))
-        if not difference.any():
-            continue
-        rms, top = np.sqrt(np.mean(a[finite]**2)), np.abs(a[finite]).max()
-        fields.append(Field(
-            name, float(np.sqrt(np.mean(difference**2)) / rms) if rms else np.inf,
-            float(difference.max() / top) if top else np.inf))
-    return sorted(fields, key=lambda f: -f.error)
+#: How many times jcm's own step is repeated with disturbed inputs, to learn what
+#: rounding does to each field, and by how many units in the last place at most.
+#: One would be the rounding of the inputs alone; the two implementations also
+#: round differently at every operation in between.
+DISTURBED, UNITS = 4, 4
 
 
 class Reference:
@@ -121,21 +54,40 @@ class Reference:
         self.world = world
         self.physics = world.model.physics
         self.inputs = physics_inputs(world)
-        tendencies, diagnostics = jax.device_get(
-            jax.jit(self.physics.compute_tendencies)(**self.inputs))
-        self.result = {"tendency": tendencies, **diagnostics}
         #: Mirrors whose term is in this composition.
         self.present = {cls.name: cls for cls in map(
             REGISTRY.for_term, self.physics.terms) if cls is not None}
+        self._term_code: dict = {}
+        self._selections: dict[tuple, Any] = {}
+        self._window = None
         state = world.run_state
         self.request = RunRequest(
             state.dynamics, state.physics, state.time, state.step, world.forcing,
             WINDOW["save_interval"], WINDOW["total_time"], True, (), 0, (),
             OutputSelection())
-        self.window = None
-        #: How far each field is off with no mirror in use.
-        self.noise = {f.name: f.error for f in compare(
-            self.result, self.run(()))}
+        step = jax.jit(self.physics.compute_tendencies)
+
+        def run_jcm(state):
+            tendencies, diagnostics = jax.device_get(
+                step(**{**self.inputs, "state": state}))
+            return {"tendency": tendencies, **diagnostics}
+
+        self.noise = self._noise(run_jcm, self.inputs["state"])
+
+    def _noise(self, run: Callable[[Any], Any], state: Any) -> Noise:
+        rng = np.random.default_rng(0)
+
+        def disturb(x):
+            x = np.asarray(x)
+            if x.dtype != np.float32:
+                return x
+            return x + np.spacing(x) * rng.integers(
+                -UNITS, UNITS + 1, x.shape).astype(np.float32)
+
+        host = jax.device_get(state)
+        return Noise(run(state), [run(jax.tree.map(disturb, host))
+                                  for _ in range(DISTURBED)],
+                     self.world.model.coords.horizontal.nodal_shape)
 
     def with_needs(self, names: Iterable[str]) -> set[str]:
         """Return ``names`` and every mirror they need, directly or not."""
@@ -155,63 +107,68 @@ class Reference:
                 return left
             left = fewer
 
-    def selection(self, names: Iterable[str]) -> Any:
-        """Return the choice of the mirrors ``names`` and those they need."""
-        wanted = self.with_needs(names)
+    def selection(self, names: Iterable[str], as_run: bool = False) -> Any:
+        """Return the choice of the mirrors ``names`` and those they need.
+
+        The jcm terms are compiled one by one and shared between selections,
+        unless ``as_run`` asks for the blocks a model run compiles.
+        """
+        wanted = frozenset(self.with_needs(names))
+        if (wanted, as_run) in self._selections:
+            return self._selections[wanted, as_run]
         selection = REGISTRY.select(
             self.physics, disabled=set(self.present) - wanted, verified=False)
         left_out = wanted.intersection(selection.skipped)
         if left_out:
             raise RuntimeError("; ".join(f"{name}: {selection.skipped[name]}"
                                          for name in sorted(left_out)))
+        if not as_run:
+            selection = dataclasses.replace(selection, term_code=self._term_code)
+        self._selections[wanted, as_run] = selection
         return selection
 
-    def run(self, names: Iterable[str]) -> Any:
-        """Run the staged step with the mirrors ``names`` and those they need."""
+    def run(self, selection: Any) -> Any:
+        """Run the staged step with the mirrors of ``selection``."""
         tendencies, diagnostics = jax.device_get(staged.compute_tendencies(
             self.physics, self.inputs["state"], self.inputs["forcing"],
             self.inputs["terrain"], self.inputs["prev_physics_data"],
-            selection=self.selection(names)))
+            selection=selection))
         return {"tendency": tendencies, **diagnostics}
 
-    def check(self, names: Iterable[str]) -> tuple[list[Field], list[Field]]:
-        """Compare that step's outputs with jcm's, worst field first.
+    def check(self, names: Iterable[str], as_run: bool = False) -> list[Field]:
+        """Compare one physics step with jcm's, worst field first."""
+        return self.noise.compare(self.run(self.selection(names, as_run)),
+                                  self._not_compared(names))
 
-        Returns the fields that differ by too much, and all that differ.
-        """
-        return _beyond(self.noise, TOLERANCE,
-                       compare(self.result, self.run(names)))
+    def _not_compared(self, names: Iterable[str]) -> list[str]:
+        return [pattern for name in self.with_needs(names)
+                for pattern in self.present[name].not_compared]
 
-    def run_window(self, names: Iterable[str]) -> Any:
-        """Integrate the window with this package's loop and those mirrors."""
-        from jcm_metal.loop import run
-
-        with REGISTRY.using(self.physics, self.selection(names)):
-            return _window_result(run.run(self.world.model, self.request))
-
-    def check_window(self, names: Iterable[str]) -> tuple[list[Field], list[Field]]:
-        """Compare a window of steps with jcm's loop, as :meth:`check` does a step.
+    def check_window(self, names: Iterable[str],
+                     as_run: bool = False) -> list[Field]:
+        """Compare a window of steps of the run loop with jcm's.
 
         This is what sees a result handed from one step to the next.
         """
         from jcm.model import Model
 
-        if self.window is None:
-            self.window = _window_result(Model._run_from_state(
-                self.world.model, *self.request.run_args()))
-            self.window_noise = {f.name: f.error for f in compare(
-                self.window, self.run_window(()))}
-        return _beyond(self.window_noise, WINDOW_TOLERANCE,
-                       compare(self.window, self.run_window(names)))
+        from jcm_metal.loop import run
+
+        model = self.world.model
+        if self._window is None:
+            def run_jcm(state):
+                request = dataclasses.replace(self.request, initial_state=state)
+                return _window_result(
+                    model, Model._run_from_state(model, *request.run_args()))
+
+            self._window = self._noise(run_jcm, self.request.initial_state)
+        with REGISTRY.using(self.physics, self.selection(names, as_run)):
+            return self._window.compare(
+                _window_result(model, run.run(model, self.request)),
+                self._not_compared(names))
 
 
-def _beyond(noise: dict[str, float], tolerance: float,
-            fields: list[Field]) -> tuple[list[Field], list[Field]]:
-    return [f for f in fields if f.error > max(
-        tolerance, NOISE_FACTOR * noise.get(f.name, 0.0))], fields
-
-
-def _window_result(returned: tuple) -> dict[str, Any]:
+def _window_result(model: Any, returned: tuple) -> dict[str, Any]:
     """Return what a loop returned by name, without the carry's bookkeeping.
 
     The averages of keys that only serve the next step never reach an output
@@ -219,13 +176,15 @@ def _window_result(returned: tuple) -> dict[str, Any]:
     """
     from jcm.physics.composable_physics import ComposablePhysics
 
-    state, carry, _, step, predictions, _, _ = jax.device_get(returned)
-    averaged = _named(predictions)
-    averaged["physics"] = {
-        key: value for key, value in averaged["physics"].items()
-        if not key.startswith("_")
-        and key not in ComposablePhysics._EXCLUDED_OUTPUT_KEYS}
-    return {"state": state, "carry": carry, "step": step, "output": averaged}
+    dynamics, carry, _, step, predictions, _, _ = returned
+    output = {key: value for key, value in predictions.physics.items()
+              if not key.startswith("_")
+              and key not in ComposablePhysics._EXCLUDED_OUTPUT_KEYS}
+    return jax.device_get({
+        # On the grid, where an error has a place.
+        "state": model.dycore.to_physics_state(dynamics),
+        "carry": carry, "step": step, "mean_state": predictions.dynamics,
+        "mean": output})
 
 
 def references(world: Any) -> dict[str, dict[str, str]]:

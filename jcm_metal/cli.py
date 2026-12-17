@@ -20,7 +20,9 @@ import argparse
 import importlib.metadata
 import os
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import jax
 
@@ -49,12 +51,9 @@ def parity(args: argparse.Namespace) -> int:
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 5)
     print("building the test world ...", flush=True)
     built = world.build(cache_dir=args.cache)
-    print("running jcm's own physics step ...", flush=True)
+    print("running jcm's own physics step, and again with disturbed inputs ...",
+          flush=True)
     reference = check.Reference(built)
-    worst = max(reference.noise, key=reference.noise.get, default=None)
-    if worst is not None:
-        print(f"rounding of jcm's own code compiled in other pieces: up to "
-              f"{reference.noise[worst]:.1e} ({worst})", flush=True)
     names = args.only or sorted(reference.present)
     unknown = set(names) - set(reference.present)
     if unknown:
@@ -76,53 +75,61 @@ def parity(args: argparse.Namespace) -> int:
                          for name in names if name in together}
     broken = [label for label, group in combinations.items()
               for window in (False, True)
-              if _round(reference, label, group, args, window) is None]
+              if not _round(reference, label, group, args, window,
+                            as_run=label == "all together")]
     if args.write_lock and broken:
         print("lock not written: the mirrors do not agree in combination")
     elif args.write_lock:
-        _write_lock(built, errors)
+        _write_lock(reference, errors)
     return 1 if failed or broken else 0
 
 
 def _round(reference, label: str, group: set[str], args,
-           window: bool = False) -> float | None:
+           window: bool = False, as_run: bool = False) -> Any:
     """Check the mirrors ``group`` in use together and print the outcome.
 
-    One physics step, or with ``window`` the run loop over a dozen. Returns the worst field's error, or ``None`` if it is too large.
+    One physics step, or with ``window`` the run loop over a dozen. Returns the
+    field that is closest to failing, or ``None`` if one fails.
     """
-    from jcm_metal.parity import check
+    from jcm_metal.parity.compare import Field
 
     label += " over 12 steps" if window else ""
+    start = time.perf_counter()
     try:
-        wrong, fields = (reference.check_window if window
-                         else reference.check)(group)
+        fields = (reference.check_window if window else reference.check)(
+            group, as_run)
     except Exception as error:  # noqa: BLE001 - report it and go on
         if args.verbose:
             raise
         print(f"ERROR   {label}: {type(error).__name__}: {error}", flush=True)
         return None
-    worst = fields[0] if fields else check.Field("every field equal", 0.0, 0.0)
+    wrong = [field for field in fields if field.severity > 1]
+    worst = fields[0] if fields else Field("no fields")
     needs = sorted(reference.with_needs(group) - group)
     print(f"{'DIFFERS' if wrong else 'ok     '} {label}"
           + (f" (with {', '.join(needs)})" if needs else "")
-          + f": worst {worst.name}, relative rms {worst.error:.1e}", flush=True)
+          + (f": {len(wrong)} of {len(fields)} fields" if wrong
+             else f": closest to failing {worst}")
+          + f" [{time.perf_counter() - start:.0f} s]", flush=True)
     for field in (fields if args.verbose else wrong)[:args.fields]:
-        print("        ", field)
-    return None if wrong else worst.error
+        print("        ", field, flush=True)
+    return None if wrong else worst
 
 
-def _write_lock(built, errors) -> None:
+def _write_lock(reference, errors) -> None:
     from jcm_metal.mirrors import REGISTRY
     from jcm_metal.parity import check
 
-    references = check.references(built)
     updates = {}
-    for name, reference in references.items():
-        if name in REGISTRY.relied_on or name in errors:
-            previous = REGISTRY.lock.entries.get(name, {})
-            updates[name] = {**previous, "reference": reference}
-            if name in errors:
-                updates[name]["error"] = float(f"{errors[name]:.1e}")
+    for name, code in check.references(reference.world).items():
+        if name not in errors and name not in REGISTRY.relied_on:
+            continue
+        updates[name] = {**REGISTRY.lock.entries.get(name, {}), "reference": code}
+        if name in errors:
+            updates[name]["closest_to_failing"] = str(errors[name])
+            updates[name].pop("not_compared", None)
+            if reference.present[name].not_compared:
+                updates[name]["not_compared"] = reference.present[name].not_compared
     REGISTRY.lock.write(updates, compared_with=_versions())
     print(f"wrote {len(updates)} entries to {REGISTRY.lock.path}")
 

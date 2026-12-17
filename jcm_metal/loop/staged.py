@@ -73,6 +73,8 @@ _PER_SELECTION: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 def _scoped(selection: Selection, name: str) -> dict:
     """Return the cache called ``name`` of ``selection``, creating it if needed."""
+    if selection.term_code is not None and name in ("block", "block_reads"):
+        return selection.term_code.setdefault(name, {})
     return _PER_SELECTION.setdefault(selection, {}).setdefault(name, {})
 
 
@@ -377,7 +379,8 @@ def _get_stage_plan(physics: Any, selection: Selection) -> list:
         mirror = selection.get(terms[i])
         following = selection.get(terms[i + 1]) if i + 1 < len(terms) else None
         if mirror is None:
-            if not stages or stages[-1][0] != "jax_block":
+            if (not stages or stages[-1][0] != "jax_block"
+                    or selection.term_code is not None):
                 stages.append(("jax_block", ()))
             stages[-1] = ("jax_block", (*stages[-1][1], terms[i]))
         elif (hasattr(following, "can_fuse")
@@ -1055,7 +1058,11 @@ def _get_or_compile_jax_block(
         n_tracers=len(tracer_keys),
     )
     blocks[key] = compiled
-    _scoped(selection, "block_reads")[(block_ids, tracer_keys)] = compiled[2]
+    # Another version of the block, compiled for other diagnostics, may read
+    # other tracers.
+    reads = _scoped(selection, "block_reads")
+    reads[(block_ids, tracer_keys)] = frozenset(compiled[2]).union(
+        reads.get((block_ids, tracer_keys), ()))
     return compiled
 
 

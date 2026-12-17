@@ -15,10 +15,10 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from jcm_metal.loop import staged
 from jcm_metal.mirror.registry import parameter_name
 from jcm_metal.mirrors import REGISTRY
 from jcm_metal.parity.check import Reference
+from jcm_metal.parity.compare import named
 
 #: Relative size of a nudge. Large against round-off, small enough to stay in
 #: the range the schemes accept.
@@ -30,19 +30,17 @@ TOLERANCE = 0.05
 FOLLOWS, IGNORES, NO_EFFECT = "follows", "ignores it", "has no effect here"
 
 
-def _responses(base: Any, nudged: Any) -> list[np.ndarray]:
-    return [np.asarray(b, np.float64) - np.asarray(a, np.float64)
-            for a, b in zip(jax.tree.leaves(base), jax.tree.leaves(nudged))]
-
-
 def _verdict(base: Any, jcm: Any, mirror_base: Any, mirror: Any) -> str:
     """Compare how every output field moved."""
     moved = False
-    for field, want, got in zip(jax.tree.leaves(base), _responses(base, jcm),
-                                _responses(mirror_base, mirror)):
+    for name, field in base.items():
+        if field.dtype.kind != "f":
+            continue
+        want = jcm[name].astype(np.float64) - field
+        got = mirror[name].astype(np.float64) - mirror_base[name]
         size = np.sqrt(np.mean(want**2))
         # Round-off of the field itself is not a response.
-        floor = 1e-6 * np.sqrt(np.mean(np.asarray(field, np.float64)**2))
+        floor = 1e-6 * np.sqrt(np.mean(field.astype(np.float64)**2))
         if not size > 20 * floor:
             continue
         moved = True
@@ -57,17 +55,13 @@ def audit(reference: Reference, name: str) -> Iterator[tuple[str, Any, str]]:
     term = next(t for t in physics.terms
                 if getattr(REGISTRY.for_term(t), "name", None) == name)
     position = physics.terms.index(term)
-    selection = REGISTRY.select(
-        physics, disabled=set(reference.present) - reference.with_needs([name]),
-        verified=False)
+    selection = reference.selection([name])
 
     def run_mirror():
-        # A mirror reads its term's parameters when it is made. The JAX blocks
-        # around it hold only the other terms, so they stay compiled.
+        # A mirror reads its term's parameters when it is made. The compiled
+        # code around it holds only the other terms.
         selection.mirrors[id(term)] = type(selection.get(term))(term)
-        return jax.device_get(staged.compute_tendencies(
-            physics, inputs["state"], inputs["forcing"], inputs["terrain"],
-            inputs["prev_physics_data"], selection=selection))
+        return named(reference.run(selection))
 
     if not hasattr(reference, "with_parameters"):
         graph, parameters, rest = nnx.split(physics, nnx.Param, ...)
@@ -81,7 +75,9 @@ def audit(reference: Reference, name: str) -> Iterator[tuple[str, Any, str]]:
                                position: nnx.to_pure_dict(term_parameters)}
         replaced = jax.tree.unflatten(jax.tree.structure(reference.parameters),
                                       jax.tree.leaves(everything))
-        return jax.device_get(reference.with_parameters(replaced, inputs))
+        tendencies, diagnostics = jax.device_get(
+            reference.with_parameters(replaced, inputs))
+        return named({"tendency": tendencies, **diagnostics})
 
     original = nnx.state(term, nnx.Param)
     leaves, structure = jax.tree_util.tree_flatten_with_path(original)

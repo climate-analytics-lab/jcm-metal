@@ -44,6 +44,9 @@ class TermMirror:
     #: Names of mirrors whose results this one reads in their own layout, which
     #: the jcm term would not have produced.
     needs: ClassVar[tuple[str, ...]] = ()
+    #: Output fields this mirror leaves different on purpose, as patterns, with
+    #: the reason. They are not compared while it is in use, and the lock says so.
+    not_compared: ClassVar[dict[str, str]] = {}
 
     def __init__(self, term: Any) -> None:
         self.term = term
@@ -84,6 +87,10 @@ class Selection:
     mirrors: dict[int, TermMirror]
     #: Why each registered mirror whose term is present is not in use.
     skipped: dict[str, str]
+    #: ``None`` compiles neighbouring jcm terms into one function. With a dict,
+    #: each is compiled by itself and kept there, so that many selections of one
+    #: physics can share them (the parity check tries some fifty).
+    term_code: dict | None = None
 
     def get(self, term: Any) -> TermMirror | None:
         """Return the mirror standing in for ``term``, if any."""
