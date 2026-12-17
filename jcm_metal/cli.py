@@ -91,8 +91,10 @@ def _round(reference, label: str, group: set[str], args,
     One physics step, or with ``window`` the run loop over a dozen. Returns the
     field that is closest to failing, or ``None`` if one fails.
     """
+    from jcm_metal.parity.check import release_compiled_code
     from jcm_metal.parity.compare import Field
 
+    release_compiled_code()
     label += " over 12 steps" if window else ""
     start = time.perf_counter()
     try:
@@ -127,9 +129,10 @@ def _write_lock(reference, errors) -> None:
         updates[name] = {**REGISTRY.lock.entries.get(name, {}), "reference": code}
         if name in errors:
             updates[name]["closest_to_failing"] = str(errors[name])
-            updates[name].pop("not_compared", None)
-            if reference.present[name].not_compared:
-                updates[name]["not_compared"] = reference.present[name].not_compared
+            for declared in ("not_compared", "accepted_bias"):
+                updates[name].pop(declared, None)
+                if value := getattr(reference.present[name], declared):
+                    updates[name][declared] = value
     REGISTRY.lock.write(updates, compared_with=_versions())
     print(f"wrote {len(updates)} entries to {REGISTRY.lock.path}")
 

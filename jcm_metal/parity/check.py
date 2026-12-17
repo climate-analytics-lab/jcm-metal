@@ -18,6 +18,7 @@ copy, so they are recorded from the same trace.
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import jax
@@ -138,11 +139,15 @@ class Reference:
     def check(self, names: Iterable[str], as_run: bool = False) -> list[Field]:
         """Compare one physics step with jcm's, worst field first."""
         return self.noise.compare(self.run(self.selection(names, as_run)),
-                                  self._not_compared(names))
+                                  **self._declared(names))
 
-    def _not_compared(self, names: Iterable[str]) -> list[str]:
-        return [pattern for name in self.with_needs(names)
-                for pattern in self.present[name].not_compared]
+    def _declared(self, names: Iterable[str]) -> dict[str, Any]:
+        """Return what the mirrors in use say about fields they change."""
+        used = [self.present[name] for name in self.with_needs(names)]
+        return {
+            "skip": [pattern for cls in used for pattern in cls.not_compared],
+            "accepted_bias": {pattern: limit for cls in used for pattern, (limit, _)
+                              in cls.accepted_bias.items()}}
 
     def check_window(self, names: Iterable[str],
                      as_run: bool = False) -> list[Field]:
@@ -165,7 +170,23 @@ class Reference:
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(
                 _window_result(model, run.run(model, self.request)),
-                self._not_compared(names))
+                **self._declared(names))
+
+
+def release_compiled_code() -> None:
+    """Drop compiled code if the process is running out of memory maps.
+
+    Linux allows a process some 65000, and each compiled function takes several.
+    What is needed again is compiled again, or read from the compile cache.
+    """
+    try:
+        limit = int(Path("/proc/sys/vm/max_map_count").read_text())
+        with open("/proc/self/maps") as maps:
+            used = sum(1 for _ in maps)
+    except OSError:
+        return
+    if used > limit // 3:
+        jax.clear_caches()
 
 
 def _window_result(model: Any, returned: tuple) -> dict[str, Any]:

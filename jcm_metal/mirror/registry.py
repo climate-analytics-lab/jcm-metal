@@ -47,6 +47,10 @@ class TermMirror:
     #: Output fields this mirror leaves different on purpose, as patterns, with
     #: the reason. They are not compared while it is in use, and the lock says so.
     not_compared: ClassVar[dict[str, str]] = {}
+    #: Output fields whose float32 rounding all goes one way, as patterns, with
+    #: the accepted mean difference relative to the field's size and the reason.
+    #: Show that it is rounding first, by comparing both with jcm in float64.
+    accepted_bias: ClassVar[dict[str, tuple[float, str]]] = {}
 
     def __init__(self, term: Any) -> None:
         self.term = term

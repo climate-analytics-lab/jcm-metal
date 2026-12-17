@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
-from typing import Any, Iterable, Sequence
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
 
 import jax
 import numpy as np
@@ -146,12 +147,15 @@ class Noise:
         bias = abs(off[~stray].sum())
         return int(stray.sum()), float(bias / size) if size else 0.0
 
-    def compare(self, result: Any, skip: Iterable[str] = ()) -> list[Field]:
+    def compare(self, result: Any, skip: Sequence[str] = (),
+                accepted_bias: Mapping[str, float] = MappingProxyType({}),
+                ) -> list[Field]:
         """Compare ``result`` with the reference; worst field first.
 
-        ``skip`` are patterns of field names to leave out.
+        ``skip`` are patterns of field names to leave out, and ``accepted_bias``
+        raises the limit on the bias of those that match.
         """
-        found, fields, skip = named(result), [], tuple(skip)
+        found, fields = named(result), []
         for name, want in self.reference.items():
             if any(fnmatch.fnmatch(name, pattern) for pattern in skip):
                 continue
@@ -172,5 +176,7 @@ class Noise:
                 stray, bias = self._judge(difference, self.reach[name])
                 fields.append(Field(
                     name, stray, int(SPARE * len(difference[0])) + 2 * self.stray[name],
-                    bias, max(BIAS, MARGIN * self.bias[name])))
+                    bias, max(BIAS, MARGIN * self.bias[name],
+                              *(limit for pattern, limit in accepted_bias.items()
+                                if fnmatch.fnmatch(name, pattern)))))
         return sorted(fields, key=lambda f: -f.severity)

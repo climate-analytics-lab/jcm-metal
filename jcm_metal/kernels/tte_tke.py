@@ -48,6 +48,12 @@ class TteTkeVerticalDiffusionMirror(TermMirror):
     reference = ("jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion:"
                  "TteTkeVerticalDiffusion")
     takes_pending_cloud_water = True
+    accepted_bias = {
+        "tendency.temperature": (5e-4, (
+            "the heating is a small difference of energies of order 1000 K, so "
+            "its rounding adds up: in float32 jcm is 5e-4 from its own float64, "
+            "this kernel 1e-4")),
+    }
 
     def __init__(self, term):
         super().__init__(term)
