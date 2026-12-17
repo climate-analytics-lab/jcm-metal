@@ -61,6 +61,30 @@ def test_a_small_wrong_coefficient_is_caught(world):
     assert worst.name == "smooth" and worst.stray == 0 and worst.severity > 1
 
 
+def test_a_column_that_rounding_tips_is_no_bias():
+    """One column in jcm's own runs switches now and then, by a lot."""
+    x = np.random.default_rng(2).random((47, *GRID)).astype(np.float32)
+    tipped = x.copy()
+    tipped[:, 5, 5] += 3.0
+    noise = Noise({"f": x}, [{"f": x}, {"f": tipped}, {"f": x}, {"f": x}], GRID)
+    assert _worst(noise, {"f": tipped}).severity <= 1
+    also = tipped * np.float32(1.00005)
+    assert _worst(noise, {"f": also}).bias == pytest.approx(5e-5, rel=0.1)
+
+
+def test_a_shift_between_levels_is_a_bias(world):
+    """Nothing is lost from the column, but it is in the wrong place."""
+    x, noise, _ = world
+    result = _plume(x)
+    moved = np.float32(3e-5) * result["smooth"][4]
+    result["smooth"][4] -= moved
+    result["smooth"][5] += moved
+    result["smooth"][8:20] *= np.float32(1.00003)
+    result["smooth"][20:32] *= np.float32(0.99997)
+    worst = _worst(noise, result)
+    assert worst.name == "smooth" and worst.stray == 0 and worst.severity > 1
+
+
 def test_an_error_in_a_few_columns_is_caught(world):
     x, noise, _ = world
     result = _plume(x)
@@ -104,6 +128,11 @@ def test_a_declared_difference_is_accepted_for_its_field_only(world):
     x, noise, _ = world
     wrong = _plume(x)
     wrong["smooth"] = wrong["smooth"] * np.float32(1 + 5e-5)
-    declared = {"smo*": Accepted(bias=1e-4, why="a test")}
-    assert noise.compare(wrong, accepted=declared)[0].severity <= 1
-    assert noise.compare(wrong, accepted={"switched": declared["smo*"]})[0].severity > 1
+    enough, too_little = (Accepted(bias=bias, why="a test") for bias in (1e-4, 1e-6))
+
+    def worst(*accepted):
+        return noise.compare(wrong, accepted=accepted)[0].severity
+
+    assert worst(("smo*", enough)) <= 1
+    assert worst(("switched", enough)) > 1
+    assert worst(("smo*", enough), ("smooth", too_little)) <= 1

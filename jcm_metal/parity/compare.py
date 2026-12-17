@@ -11,17 +11,18 @@ what jcm itself does when its inputs are disturbed (:class:`Noise`), in two ways
   any disturbed run went there. As many may stray as do among the disturbed runs
   themselves, twice over, plus :data:`SPARE` of all columns. This finds an error
   that is large somewhere.
-* **Bias.** The mean signed difference over the other columns, relative to the
-  field's mean size. Rounding errors cancel there, so it stays near 1e-6, and an
-  error far too small to see in any one column shows.
+* **Bias.** The signed difference averaged over the other columns, level by level,
+  relative to the field's mean size. Rounding errors cancel there, so that an error
+  far too small to see in any one column shows. Columns that a disturbed run moved
+  by more than :data:`TIPPED` are left out: they sit on a threshold, and one of them
+  switching from shallow to deep convection outweighs all the others.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import fnmatch
-from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 import jax
 import numpy as np
@@ -30,6 +31,9 @@ from jcm_metal.mirror.registry import Accepted
 
 #: Difference, relative to a field's RMS, that counts as none.
 TOLERANCE = 1e-4
+#: Difference, relative to a field's RMS, that takes more than rounding: the column
+#: crossed a threshold.
+TIPPED = 1e-2
 #: Accepted multiple of what the disturbed runs do.
 MARGIN = 3.0
 #: Fraction of columns that may stray in any case.
@@ -146,19 +150,19 @@ class Noise:
     def _judge(self, difference, reach: np.ndarray) -> tuple[int, float]:
         far, off, size = difference
         stray = far > np.maximum(TOLERANCE, self.margin * reach)
-        bias = abs(off[~stray].sum())
+        bias = np.abs(off[~stray & (reach <= TIPPED)].sum(0)).sum()
         return int(stray.sum()), float(bias / size) if size else 0.0
 
     def compare(self, result: Any, skip: Sequence[str] = (),
-                accepted: Mapping[str, Accepted] = MappingProxyType({}),
-                ) -> list[Field]:
-        """Compare ``result`` with the reference; worst field first.
+                accepted: Sequence[tuple[str, Accepted]] = (),
+                reference: dict[str, np.ndarray] | None = None) -> list[Field]:
+        """Compare ``result`` with jcm's, or with ``reference``; worst field first.
 
         ``skip`` are patterns of field names to leave out, and ``accepted``
-        raises the limits of those that match.
+        raises the limits of those that match. Several may match one field.
         """
         found, fields = named(result), []
-        for name, want in self.reference.items():
+        for name, want in (reference or self.reference).items():
             if any(fnmatch.fnmatch(name, pattern) for pattern in skip):
                 continue
             got = found.get(name)
@@ -179,7 +183,7 @@ class Noise:
                     fields.append(Field(name, problem="NaN or inf in other places"))
                     continue
                 stray, bias = self._judge(difference, self.reach[name])
-                limits = [limit for pattern, limit in accepted.items()
+                limits = [limit for pattern, limit in accepted
                           if fnmatch.fnmatch(name, pattern)]
                 fields.append(Field(
                     name, stray,
