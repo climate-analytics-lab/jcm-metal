@@ -199,6 +199,19 @@ class RRTMGPRadiationMirror(TermMirror):
     """
 
     reference = "jcm.physics.radiation.rrtmgp:RRTMGPRadiation"
+    not_compared = {
+        "*radiation.*_trans": (
+            "columns that stay dark until the next solve are left out of the "
+            "shortwave solve, so they carry no transmissivity, where jcm "
+            "carries one it never multiplies by any sunlight; the fluxes the "
+            "steps in between make of it are compared"),
+    }
+    accepted_bias = {
+        "*radiation.sw_heating_rate": (5e-5, (
+            "flux differences across the thin layers at the top: against a "
+            "float64 solve the mean error is 4e-5 here and 3e-6 in jcm, and "
+            "the rms errors are 3.5e-8 and 3.2e-8 K/s")),
+    }
 
     def __init__(self, term: Any) -> None:
         super().__init__(term)

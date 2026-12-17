@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterable
 
 import jax
 import numpy as np
+from jcm.predictions import physics_output_fields
 
 from jcm_metal.loop import staged
 from jcm_metal.mirror import fingerprint
@@ -196,7 +197,9 @@ def _window_result(model: Any, returned: tuple) -> dict[str, Any]:
         # On the grid, where an error has a place.
         "state": model.dycore.to_physics_state(dynamics),
         "carry": carry, "step": step, "mean_state": predictions.dynamics,
-        "mean": model.physics.data_struct_to_dict(predictions.physics)})
+        # A loop may leave out of the frames what jcm does not write.
+        "mean": physics_output_fields(predictions.physics, model.physics,
+                                      predictions.dynamics.temperature.shape[1:])})
 
 
 def references(world: Any) -> dict[str, dict[str, str]]:

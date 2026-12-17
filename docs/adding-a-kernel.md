@@ -37,7 +37,21 @@
    kernel, and compares every tendency and diagnostic. If your process does nothing in
    that world, add what it needs to `jcm_metal/parity/world.py`.
 
-3. **Record it:** `jcm-metal parity --write-lock`, and commit `reference.lock.json` with the
+   Each field that differs is printed with the number of columns that stray and the mean
+   difference (`bias`), next to what is allowed, which is what rounding alone does to jcm.
+   Many stray columns and a small bias is usually a threshold; a bias in every column is
+   usually a coefficient. `parity --only A B` finds a fault in the hand-off between two kernels.
+
+   If a difference is right, say so on the mirror, with the evidence. `not_compared` names
+   fields the kernel may leave different, such as a value nothing reads. `accepted_bias`
+   allows a mean difference that rounding does not average out; show that it is rounding by
+   comparing both sides with jcm in float64. Both are copied to the lock file.
+
+3. **Check that its parameters are read:** `jcm-metal parameters --only SimpleDrag` changes
+   each parameter of the term in turn and looks for the same change in the kernel's result.
+   One the kernel does not follow is pinned: with another value, the term runs as jcm's code.
+
+4. **Record it:** `jcm-metal parity --write-lock`, and commit `reference.lock.json` with the
    kernel.
 
 ## A kernel jcm has outrun
