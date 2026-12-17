@@ -2018,6 +2018,33 @@ def _prepare_lw_sw(
   return p_f32, t_f32, m_f32, t_face, sfc_temp, lw_bc_cols, sw_bc_cols, vmr_f32
 
 
+def stage_cloud_mask(
+    mask: Any, nz: int, n_gpt: int, nc: int, per_gpt_axis: int
+) -> Any:
+  """Return `mask` as the `(nz, n_gpt, nc)` MLX `uint8` array the kernels read.
+
+  The mask has `nz` or `nz + 2` (halo) layers, with its g-point axis at
+  `per_gpt_axis` (`1`: `(nz, n_gpt, nc)`, `0`: `(n_gpt, nz, nc)`), as in
+  `two_stream.solve_lw_zc`; a NumPy or JAX mask is copied to MLX. The kernels
+  read the mask unchecked, so any other shape raises.
+  """
+  m = mask if isinstance(mask, mx.array) else mx.array(np.asarray(mask))
+  z_axis = 1 - per_gpt_axis
+  if m.ndim == 3 and m.shape[z_axis] != nz:
+    m = m[1 : nz + 1] if z_axis == 0 else m[:, 1 : nz + 1]
+  if per_gpt_axis == 0:
+    m = mx.swapaxes(m, 0, 1)
+  if m.dtype != mx.uint8:
+    m = m.astype(mx.uint8)
+  if tuple(m.shape) != (nz, n_gpt, nc):
+    raise ValueError(
+        f"cloud mask of shape {tuple(mask.shape)} (per_gpt_axis="
+        f"{per_gpt_axis}) does not hold {n_gpt} g-points on {nz} layers of "
+        f"{nc} columns."
+    )
+  return m
+
+
 def solve_lw_sw_zc_metal(
     tables: Tables,
     pressure: Any,
@@ -2040,13 +2067,15 @@ def solve_lw_sw_zc_metal(
     with_aerosol_free: bool,
     cloud_mask_lw_per_gpt: Any,
     cloud_mask_sw_per_gpt: Any,
+    per_gpt_axis: int = 1,
 ) -> tuple[dict[str, jax.Array], dict[str, jax.Array]]:
   """Solve the LW and SW fluxes of a column-minor atmosphere in one MLX queue.
 
   The arguments after `tables` are those of `two_stream.solve_lw_zc` and
   `solve_sw_zc` (`pressure`, `temperature` and `molecules` have `nz + 2` rows,
-  halos included), with the McICA masks as MLX `uint8` arrays of shape
-  `(nz, n_gpt, nc)`, the layout the McICA kernel writes them in. Returns the
+  halos included), with the McICA masks as MLX arrays, normally the
+  `uint8` `(nz, n_gpt, nc)` the McICA kernel writes (`stage_cloud_mask` takes
+  the layouts `two_stream` does). Returns the
   two functions' output dictionaries, `(lw, sw)`, keyed by problem prefix.
 
   The gas-optics preparation is shared by the two solves and the kernels are
@@ -2132,7 +2161,8 @@ def solve_lw_sw_zc_metal(
       aerosol_optics_lw if has_aer_lw else None, nz
   )
   mask_lw_mx = (
-      cloud_mask_lw_per_gpt if has_mask_lw else mx.zeros((1,), dtype=mx.uint8)
+      stage_cloud_mask(cloud_mask_lw_per_gpt, nz, n_gpt_lw, nc, per_gpt_axis)
+      if has_mask_lw else mx.zeros((1,), dtype=mx.uint8)
   )
   v_lw_mx = {k: vmr_mx_list[slot] for k, slot in lw_vmr_slots.items()}
   lw_ci, lw_cf = _eval_cell_interp_compiled(plan_lw, p_mx, t_mx, m_mx, v_lw_mx)
@@ -2205,7 +2235,9 @@ def solve_lw_sw_zc_metal(
         aerosol_optics_sw if has_aer_sw else None, nz
     )
     mask_sw_mx = (
-        cloud_mask_sw_per_gpt if has_mask_sw else mx.zeros((1,), dtype=mx.uint8)
+        stage_cloud_mask(
+            cloud_mask_sw_per_gpt, nz, plan_sw["n_gpt"], nc, per_gpt_axis)
+        if has_mask_sw else mx.zeros((1,), dtype=mx.uint8)
     )
     v_sw_mx = {
         k: (
