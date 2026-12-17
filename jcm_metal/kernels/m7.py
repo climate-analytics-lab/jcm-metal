@@ -120,10 +120,12 @@ class M7JaxMicrophysicsMirror(TermMirror):
                for field in ("_kappa_bounds", "_kappa_dims", "_kazil_strides")}
     accepted = {field: Accepted(stray=400, bias=2e-4, why=(
         "jcm's own float32 error: against M7 in float64 the rms error of these "
-        "tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no "
-        "other field is more than 1.3 times further off here than in jcm"))
+        "tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias "
+        "2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more "
+        "than 1.3 times further off here than in jcm"))
         for field in (*(f"tendency.tracers.{name}" for name in (
-            "m_bc_as", "m_bc_ks", "m_oc_ks", "m_so4_ns", "n_ks")),
+            "m_bc_as", "m_bc_ks", "m_oc_as", "m_oc_ks", "m_so4_as", "m_so4_ks",
+            "m_so4_ns", "n_as", "n_ks")),
             "_jam_state.kappa")}
 
     def __init__(self, term):
