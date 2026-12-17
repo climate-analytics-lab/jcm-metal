@@ -85,16 +85,18 @@ together, for one physics step and for a dozen steps of the run loop. (One kerne
 single step only. The run loop's own options, such as observers and snapshots, are compared on a
 small model by the tests.)
 
-**What counts as agreeing is measured.** The physics is full of thresholds, and rounding tips
-some: disturb the inputs of jcm's own step in the last digit and hundreds of columns change in the
-third digit, a few altogether. A tolerance wide enough for that would hide a wrong coefficient. So
-jcm's step is repeated with disturbed inputs, and a kernel passes if no more columns stray than do
-then, and if the *mean* difference, in which rounding cancels, is no larger than rounding makes it. At
-best that is 2e-5 of the field for a single step and 1e-4 for the dozen steps of the run loop, where
-rounding has time to grow: an error smaller than that is not seen. A kernel that needs others is
-compared with a step that has those and not itself, so that it cannot hide behind what they declare.
-A field that has to differ is declared on the mirror, with the reason (`not_compared`, `accepted`),
-and the lock repeats it.
+**What counts as agreeing is measured.** The physics is full of thresholds, and rounding tips some:
+disturb the inputs of jcm's own step in the last digit and hundreds of columns change in the third
+digit, a few altogether. A tolerance wide enough for that would hide a wrong coefficient. So jcm's
+step is repeated with disturbed inputs, and a kernel passes if about as many columns stray as do
+then (three times as many, plus one in a hundred), and if the *mean* difference, in which rounding
+cancels, is no larger than rounding makes it. At best that is 2e-5 of the field for a single step
+and 1e-4 for the dozen steps of the run loop, where rounding has time to grow. So two kinds of error
+are not seen: one smaller than that, and one confined to a hundredth of the columns. The limits
+leave room for the machine too, as CI's processor rounds differently from the one a kernel was
+written on and tips other columns. A kernel that needs others is compared with a step that has those
+and not itself, so that it cannot hide behind what they declare. A field that has to differ is
+declared on the mirror, with the reason (`not_compared`, `accepted`), and the lock repeats it.
 
 **jcm's development branch is checked nightly.** If a fingerprint or a default changed and parity still
 holds, the lock is refreshed. If not, an issue says which kernel, which functions and which fields.

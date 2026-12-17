@@ -50,7 +50,7 @@ DISTURBED, UNITS = 4, 4
 #: Limits for the window, where rounding has a dozen steps to grow and four runs
 #: sample it poorly: between two runs with no kernel but the dynamics, the mean
 #: difference of some fields is seven times that of the disturbed runs.
-WINDOW_MARGIN, WINDOW_SPARE, WINDOW_BIAS = 10.0, 0.01, 1e-4
+WINDOW_MARGIN, WINDOW_BIAS = 10.0, 1e-4
 
 #: Resident memory above which the check drops the code it has compiled.
 MOST_RESIDENT_BYTES = 8e9
@@ -200,8 +200,7 @@ class Reference:
             release_memory(most=0)
             self._window = self._noise(
                 run_jcm, self.request.initial_state,
-                margin=WINDOW_MARGIN, spare=WINDOW_SPARE,
-                least_bias=WINDOW_BIAS)
+                margin=WINDOW_MARGIN, least_bias=WINDOW_BIAS)
             release_memory()
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(

@@ -164,17 +164,17 @@
     "jcm.physics.aerosol.jam.tracer_layout:number_name": "1568fa9c9885",
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
+   "follows": [
+    "params.acc_scale",
+    "params.z0",
+    "params.z_ref"
+   ],
    "settings": {
     "_spec": "sha256:17b08c031d93",
     "_split_fluxes": false,
     "params.u_star_default": 0.30000001192092896
    },
-   "closest_to_failing": "turb_dry_du: 0 stray columns (10 allowed), bias 1.4e-07 (2.0e-05 allowed)",
-   "follows": [
-    "params.acc_scale",
-    "params.z0",
-    "params.z_ref"
-   ]
+   "closest_to_failing": "turb_dry_du: 0 stray columns (10 allowed), bias 1.4e-07 (2.0e-05 allowed)"
   },
   "ConvectiveTracerTransport": {
    "reference": {
@@ -194,16 +194,16 @@
     "jcm.physics_interface:working_tracers": "641fb23acbfb",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
-   "settings": {
-    "_csr_conv": "sha256:999826b68a1b",
-    "_tracer_names": "sha256:ce0ce7bd291f"
-   },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
    "follows": [
     "params.conv_scav_scale",
     "params.csr_conv",
     "params.transport_scale"
-   ]
+   ],
+   "settings": {
+    "_csr_conv": "sha256:999826b68a1b",
+    "_tracer_names": "sha256:ce0ce7bd291f"
+   },
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "DmsEmissions": {
    "reference": {
@@ -220,13 +220,13 @@
     "jcm.physics.aerosol.jam.tracer_layout:gas_name": "03a100ff893c",
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
+   "follows": [
+    "params.flux_scale"
+   ],
    "settings": {
     "_spec": "sha256:17b08c031d93"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.flux_scale"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "DustEmissions": {
    "reference": {
@@ -299,6 +299,18 @@
     "jcm.physics.surface.slim.slim_term:resolve_state": "c334e06bfe23",
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
+   "follows": [
+    "params.a_rnolds",
+    "params.b_rnolds",
+    "params.d_thrsld",
+    "params.flux_scale",
+    "params.ndurough",
+    "params.nduscale_reg",
+    "params.r_dust_umin",
+    "params.soil_table",
+    "params.uth_coeff",
+    "params.x_rnolds"
+   ],
    "settings": {
     "_accum": "sha256:021eb75a7457",
     "_accum_um": [
@@ -340,19 +352,7 @@
     "params.w0": 0.9900000095367432,
     "params.xeff": 10.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.a_rnolds",
-    "params.b_rnolds",
-    "params.d_thrsld",
-    "params.flux_scale",
-    "params.ndurough",
-    "params.nduscale_reg",
-    "params.r_dust_umin",
-    "params.soil_table",
-    "params.uth_coeff",
-    "params.x_rnolds"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "HamActivation": {
    "reference": {
@@ -423,6 +423,11 @@
     "jcm.physics_interface:PhysicsTendency.zeros": "f1b1293accae",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
+   "follows": [
+    "params.aero_scale",
+    "params.w_scale",
+    "params.w_sigma_min"
+   ],
    "settings": {
     "_activating_mass_names": [
      "m_so4_ks",
@@ -478,12 +483,7 @@
     "params.fact_tke_lin_leaitch": 1.3300000429153442,
     "params.w_min": 0.0
    },
-   "closest_to_failing": "tendency.tracers.qni: 0 stray columns (12 allowed), bias 7.5e-07 (6.2e-05 allowed)",
-   "follows": [
-    "params.aero_scale",
-    "params.w_scale",
-    "params.w_sigma_min"
-   ]
+   "closest_to_failing": "tendency.tracers.qni: 0 stray columns (12 allowed), bias 7.5e-07 (6.3e-05 allowed)"
   },
   "HamLutOpticsTerm": {
    "reference": {
@@ -524,6 +524,7 @@
     "jcm.physics_interface:PhysicsTendency.zeros": "f1b1293accae",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
+   "follows": [],
    "settings": {
     "_cache": "sha256:dd4e2d6890b8",
     "_ham_tables": "sha256:501e7f6d4ca6",
@@ -536,8 +537,7 @@
     "_species_ni_550": [],
     "table_source": "jcm_built"
    },
-   "closest_to_failing": "_jam_optics.ssa_sw_per_band: 35 stray columns (52 allowed), bias 1.1e-07 (2.0e-05 allowed)",
-   "follows": []
+   "closest_to_failing": "_jam_optics.ssa_sw_per_band: 35 stray columns (52 allowed), bias 1.1e-07 (2.0e-05 allowed)"
   },
   "HinesGwd": {
    "reference": {
@@ -566,6 +566,15 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "params.heating_efficiency",
+    "params.min_vertical_wavenumber",
+    "params.rms_launch_wind",
+    "params.smoothing_coeff",
+    "params.spectrum_width_factor",
+    "params.typical_horizontal_wavenumber",
+    "params.wave_amplitude_factor"
+   ],
    "settings": {
     "_launch_level_explicit": false,
     "launch_level": 10,
@@ -575,16 +584,7 @@
     "params.diffusion_efficiency": 0.5,
     "params.mol_diffusion_factor": 1.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.heating_efficiency",
-    "params.min_vertical_wavenumber",
-    "params.rms_launch_wind",
-    "params.smoothing_coeff",
-    "params.spectrum_width_factor",
-    "params.typical_horizontal_wavenumber",
-    "params.wave_amplitude_factor"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "IceNucleation": {
    "reference": {
@@ -613,6 +613,7 @@
     "jcm.physics_interface:PhysicsTendency.zeros": "f1b1293accae",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
+   "follows": [],
    "settings": {
     "_classes": [
      "HamFreezingClasses",
@@ -638,8 +639,7 @@
     ],
     "_spec": "sha256:17b08c031d93"
    },
-   "closest_to_failing": "freezing_aerosol.dust_insoluble_accumulation: 0 stray columns (16 allowed), bias 4.0e-06 (3.0e-05 allowed)",
-   "follows": []
+   "closest_to_failing": "freezing_aerosol.dust_insoluble_coarse: 0 stray columns (14 allowed), bias 2.5e-06 (2.0e-05 allowed)"
   },
   "Lohmann2MMicrophysics": {
    "reference": {
@@ -807,6 +807,46 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "params.activation_smoothing",
+    "params.alfased_1",
+    "params.alfased_3",
+    "params.betased_1",
+    "params.betased_3",
+    "params.cauloc",
+    "params.ccraut",
+    "params.ccraut_cdnc_expo",
+    "params.ccsaut",
+    "params.ccwmin",
+    "params.cdnc_min_fixed",
+    "params.ceffmax",
+    "params.ceffmin",
+    "params.clmin",
+    "params.cn0s",
+    "params.cons4",
+    "params.conv_effr2mvr",
+    "params.crhoi",
+    "params.crhosno",
+    "params.cthomi",
+    "params.cvtfall",
+    "params.eps",
+    "params.exm1_1",
+    "params.exp_1",
+    "params.fact_PK",
+    "params.fact_coll_eff",
+    "params.fact_tke",
+    "params.fall",
+    "params.grav",
+    "params.icemax",
+    "params.icemin",
+    "params.immersion_coefficient_dust",
+    "params.mi",
+    "params.pirho_rcp",
+    "params.pow_PK",
+    "params.ri_vol_mean_1",
+    "params.tmelt",
+    "params.xsec"
+   ],
    "settings": {
     "_inversion_range": [
      39,
@@ -863,47 +903,7 @@
      "pfsnow"
     ]
    },
-   "closest_to_failing": "budget_ptend_oc: 1 stray columns (12 allowed), bias 1.3e-07 (6.8e-05 allowed)",
-   "follows": [
-    "params.activation_smoothing",
-    "params.alfased_1",
-    "params.alfased_3",
-    "params.betased_1",
-    "params.betased_3",
-    "params.cauloc",
-    "params.ccraut",
-    "params.ccraut_cdnc_expo",
-    "params.ccsaut",
-    "params.ccwmin",
-    "params.cdnc_min_fixed",
-    "params.ceffmax",
-    "params.ceffmin",
-    "params.clmin",
-    "params.cn0s",
-    "params.cons4",
-    "params.conv_effr2mvr",
-    "params.crhoi",
-    "params.crhosno",
-    "params.cthomi",
-    "params.cvtfall",
-    "params.eps",
-    "params.exm1_1",
-    "params.exp_1",
-    "params.fact_PK",
-    "params.fact_coll_eff",
-    "params.fact_tke",
-    "params.fall",
-    "params.grav",
-    "params.icemax",
-    "params.icemin",
-    "params.immersion_coefficient_dust",
-    "params.mi",
-    "params.pirho_rcp",
-    "params.pow_PK",
-    "params.ri_vol_mean_1",
-    "params.tmelt",
-    "params.xsec"
-   ]
+   "closest_to_failing": "budget_ptend_oc: 1 stray columns (12 allowed), bias 1.3e-07 (6.8e-05 allowed)"
   },
   "LottMillerSso": {
    "reference": {
@@ -932,17 +932,17 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "params.blocked_flow_drag_coeff",
+    "params.wave_drag_coeff"
+   ],
    "settings": {
     "_nktopg": 45,
     "params.min_orog_std": 1.0,
     "params.min_peak_minus_mean_elevation": 1.0,
     "params.mountain_lift_coeff": 0.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.blocked_flow_drag_coeff",
-    "params.wave_drag_coeff"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "M7JaxMicrophysics": {
    "reference": {
@@ -1152,6 +1152,7 @@
     "m7_jax.redistribution:_cumulative_normal_core": "f830fab8553e",
     "m7_jax.redistribution:_repartition_all_soa": "665a17301fcd"
    },
+   "follows": [],
    "settings": {
     "_aerosol_names": "sha256:44e81a71df7d",
     "_chunk_size": null,
@@ -1228,40 +1229,59 @@
     ],
     "_sulfate_kwargs": []
    },
-   "closest_to_failing": "tendency.tracers.n_as: 6 stray columns (18 allowed), bias 2.8e-05 (3.4e-05 allowed)",
+   "closest_to_failing": "tendency.tracers.m_oc_ks: 258 stray columns (400 allowed), bias 2.4e-05 (2.0e-04 allowed)",
    "accepted": {
     "tendency.tracers.m_bc_as": {
-     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no other field is more than 1.3 times further off here than in jcm",
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
      "stray": 400,
      "bias": 0.0002
     },
     "tendency.tracers.m_bc_ks": {
-     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no other field is more than 1.3 times further off here than in jcm",
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
+     "stray": 400,
+     "bias": 0.0002
+    },
+    "tendency.tracers.m_oc_as": {
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
      "stray": 400,
      "bias": 0.0002
     },
     "tendency.tracers.m_oc_ks": {
-     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no other field is more than 1.3 times further off here than in jcm",
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
+     "stray": 400,
+     "bias": 0.0002
+    },
+    "tendency.tracers.m_so4_as": {
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
+     "stray": 400,
+     "bias": 0.0002
+    },
+    "tendency.tracers.m_so4_ks": {
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
      "stray": 400,
      "bias": 0.0002
     },
     "tendency.tracers.m_so4_ns": {
-     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no other field is more than 1.3 times further off here than in jcm",
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
+     "stray": 400,
+     "bias": 0.0002
+    },
+    "tendency.tracers.n_as": {
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
      "stray": 400,
      "bias": 0.0002
     },
     "tendency.tracers.n_ks": {
-     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no other field is more than 1.3 times further off here than in jcm",
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
      "stray": 400,
      "bias": 0.0002
     },
     "_jam_state.kappa": {
-     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no other field is more than 1.3 times further off here than in jcm",
+     "why": "jcm's own float32 error: against M7 in float64 the rms error of these tendencies is 2e-5 to 1.4e-3 in jcm and 2e-6 to 4e-5 here, their bias 2e-5 to 1.2e-4 in jcm and below 8e-6 here, and no other field is more than 1.3 times further off here than in jcm",
      "stray": 400,
      "bias": 0.0002
     }
-   },
-   "follows": []
+   }
   },
   "PrescribedOxidants": {
    "reference": {
@@ -1277,6 +1297,7 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:PhysicsTendency.zeros": "f1b1293accae"
    },
+   "follows": [],
    "settings": {
     "params.cos_zenith_fallback": 0.25,
     "params.h2o2_ref_vmr": 4.999999858590343e-10,
@@ -1284,8 +1305,7 @@
     "params.o3_fallback_vmr": 3.999999975690116e-08,
     "params.oh_ref": 2500000.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": []
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "RRTMGPRadiation": {
    "reference": {
@@ -1566,6 +1586,15 @@
     "rrtmgp.smooth_ops:smooth_gate": "bf1b83112605",
     "rrtmgp.smooth_ops:smooth_minimum": "6b36acd5e7ef"
    },
+   "follows": [
+    "params.cloud_inhomogeneity_ice",
+    "params.cloud_inhomogeneity_liquid",
+    "params.cloud_inhomogeneity_liquid_convective",
+    "params.mcica_freeze_step",
+    "params.radiation_interval",
+    "params.solar_constant",
+    "params.tau_threshold"
+   ],
    "settings": {
     "_aerosol_free": false,
     "_aerosol_free_interval": 1,
@@ -1617,16 +1646,7 @@
      "stray": 400,
      "bias": 5e-05
     }
-   },
-   "follows": [
-    "params.cloud_inhomogeneity_ice",
-    "params.cloud_inhomogeneity_liquid",
-    "params.cloud_inhomogeneity_liquid_convective",
-    "params.mcica_freeze_step",
-    "params.radiation_interval",
-    "params.solar_constant",
-    "params.tau_threshold"
-   ]
+   }
   },
   "ResetEmissionFluxes": {
    "reference": {
@@ -1634,11 +1654,11 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:PhysicsTendency.zeros": "f1b1293accae"
    },
+   "follows": [],
    "settings": {
     "_keys": "sha256:7795e6f1d56f"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": []
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "RunLoop": {
    "reference": {
@@ -1844,6 +1864,12 @@
     "jcm.physics.aerosol.jam.tracer_layout:number_name": "1568fa9c9885",
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
+   "follows": [
+    "params.accumulation_scale",
+    "params.coarse_scale",
+    "params.scale",
+    "params.wind_exponent_long"
+   ],
    "settings": {
     "_long": [
      "ArrayImpl",
@@ -1857,13 +1883,7 @@
     "_spec": "sha256:17b08c031d93",
     "params.wind_exponent": 3.4100000858306885
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.accumulation_scale",
-    "params.coarse_scale",
-    "params.scale",
-    "params.wind_exponent_long"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "SemiLagrangianStep": {
    "reference": {
@@ -2086,14 +2106,14 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
+   "follows": [
+    "params.velocity_scale"
+   ],
    "settings": {
     "_spec": "sha256:17b08c031d93",
     "_split_fluxes": false
    },
-   "closest_to_failing": "sed_du: 0 stray columns (10 allowed), bias 1.1e-07 (2.0e-05 allowed)",
-   "follows": [
-    "params.velocity_scale"
-   ]
+   "closest_to_failing": "sed_du: 0 stray columns (10 allowed), bias 1.1e-07 (2.0e-05 allowed)"
   },
   "SulfurGasChemistry": {
    "reference": {
@@ -2131,12 +2151,12 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
-   "settings": {},
-   "closest_to_failing": "_jam_state.r_dry: 6 stray columns (12 allowed), bias 4.0e-09 (2.0e-05 allowed)",
    "follows": [
     "params.so2_oh_scale",
     "params.soag_production"
-   ]
+   ],
+   "settings": {},
+   "closest_to_failing": "_jam_state.r_dry: 6 stray columns (12 allowed), bias 4.0e-09 (2.0e-05 allowed)"
   },
   "TiedtkeConvection": {
    "reference": {
@@ -2265,6 +2285,23 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "params.cmfdeps",
+    "params.cprcon",
+    "params.cu_cbfac",
+    "params.cu_centrmax",
+    "params.cu_cmfctop",
+    "params.cu_dnoprc_land",
+    "params.cu_dnoprc_ocean",
+    "params.cu_midlev_rh",
+    "params.cu_midlev_zmin",
+    "params.cu_updraft_velocity",
+    "params.entrdd",
+    "params.entrmid",
+    "params.entrpen",
+    "params.entrscv",
+    "params.tau"
+   ],
    "settings": {
     "_updraft_precip_cover": true,
     "params.ascent_buoyancy_width": 0.0,
@@ -2294,24 +2331,7 @@
      "omega"
     ]
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 4.1e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.cmfdeps",
-    "params.cprcon",
-    "params.cu_cbfac",
-    "params.cu_centrmax",
-    "params.cu_cmfctop",
-    "params.cu_dnoprc_land",
-    "params.cu_dnoprc_ocean",
-    "params.cu_midlev_rh",
-    "params.cu_midlev_zmin",
-    "params.cu_updraft_velocity",
-    "params.entrdd",
-    "params.entrmid",
-    "params.entrpen",
-    "params.entrscv",
-    "params.tau"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 4.1e-05 (1.3e-04 allowed)"
   },
   "TracerVerticalDiffusion": {
    "reference": {
@@ -2322,13 +2342,13 @@
     "jcm.physics_interface:working_tracers": "641fb23acbfb",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "params.diffusion_scale"
+   ],
    "settings": {
     "_tracer_names": "sha256:ce0ce7bd291f"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.diffusion_scale"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "TteTkeVerticalDiffusion": {
    "reference": {
@@ -2518,6 +2538,37 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "ice_params.freezing_temperature",
+    "ice_params.heat_capacity_layer",
+    "ice_params.ice_conductivity",
+    "ice_params.ice_density",
+    "ice_params.ice_specific_heat",
+    "ice_params.thickness_north",
+    "params.cchar",
+    "params.closure_h1",
+    "params.closure_h2",
+    "params.closure_m1",
+    "params.closure_m2",
+    "params.closure_m4",
+    "params.free_convection_coefficient",
+    "params.free_convection_exponent",
+    "params.louis_cb",
+    "params.louis_cc",
+    "params.mixing_length_asymptote",
+    "params.pbl_dynamic_height_factor",
+    "params.surface_layer_fsl",
+    "params.surface_tke_convective_factor",
+    "slim_params.bucket_beta_fraction",
+    "slim_params.bucket_depth_scale",
+    "slim_params.evap_res_scale",
+    "slim_params.heat_roughness_fraction",
+    "slim_params.max_freezable_water",
+    "slim_params.momentum_roughness_fraction",
+    "slim_params.resistance_cap",
+    "slim_params.soil_depth_growth",
+    "slim_params.soil_depth_scale"
+   ],
    "settings": {
     "couple_surface": true,
     "ice_params.melt_width": 0.5,
@@ -2570,38 +2621,7 @@
      "stray": 0,
      "bias": 0.0005
     }
-   },
-   "follows": [
-    "ice_params.freezing_temperature",
-    "ice_params.heat_capacity_layer",
-    "ice_params.ice_conductivity",
-    "ice_params.ice_density",
-    "ice_params.ice_specific_heat",
-    "ice_params.thickness_north",
-    "params.cchar",
-    "params.closure_h1",
-    "params.closure_h2",
-    "params.closure_m1",
-    "params.closure_m2",
-    "params.closure_m4",
-    "params.free_convection_coefficient",
-    "params.free_convection_exponent",
-    "params.louis_cb",
-    "params.louis_cc",
-    "params.mixing_length_asymptote",
-    "params.pbl_dynamic_height_factor",
-    "params.surface_layer_fsl",
-    "params.surface_tke_convective_factor",
-    "slim_params.bucket_beta_fraction",
-    "slim_params.bucket_depth_scale",
-    "slim_params.evap_res_scale",
-    "slim_params.heat_roughness_fraction",
-    "slim_params.max_freezable_water",
-    "slim_params.momentum_roughness_fraction",
-    "slim_params.resistance_cap",
-    "slim_params.soil_depth_growth",
-    "slim_params.soil_depth_scale"
-   ]
+   }
   },
   "VolcanicEmissions": {
    "reference": {
@@ -2624,6 +2644,7 @@
     "jcm.physics.aerosol.jam.tracer_layout:number_name": "1568fa9c9885",
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
+   "follows": [],
    "settings": {
     "_so2_to_so4_mass": 1.4994677305221558,
     "_spec": "sha256:17b08c031d93",
@@ -2631,8 +2652,7 @@
     "params.eruption_scale": 1.0,
     "params.so4_primary_fraction": 0.02500000037252903
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": []
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "WetScavenging": {
    "reference": {
@@ -2747,6 +2767,12 @@
     "jcm.physics_interface:working_tracers": "641fb23acbfb",
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
+   "follows": [
+    "params.conv_updraft_velocity",
+    "params.impact_scale",
+    "params.incloud_scale",
+    "params.sol_factb"
+   ],
    "settings": {
     "_below_cloud_lookup": "ham",
     "_croft_tables": [
@@ -2798,13 +2824,7 @@
     ],
     "scheme": "ham"
    },
-   "closest_to_failing": "tendency.tracers.m_ss_cs: 0 stray columns (28 allowed), bias 5.3e-08 (2.1e-05 allowed)",
-   "follows": [
-    "params.conv_updraft_velocity",
-    "params.impact_scale",
-    "params.incloud_scale",
-    "params.sol_factb"
-   ]
+   "closest_to_failing": "tendency.tracers.m_ss_cs: 0 stray columns (28 allowed), bias 5.3e-08 (2.4e-05 allowed)"
   },
   "jcm.physics.chemistry.simple_chemistry:SimpleChemistry": {
    "reference": {

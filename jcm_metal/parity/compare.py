@@ -9,8 +9,8 @@ what jcm itself does when its inputs are disturbed (:class:`Noise`), in two ways
 * **Stray columns.** A column strays if it is further from jcm's than
   :data:`TOLERANCE` of the field's RMS and than :data:`MARGIN` times the furthest
   any disturbed run went there. As many may stray as do among the disturbed runs
-  themselves, twice over, plus :data:`SPARE` of all columns. This finds an error
-  that is large somewhere.
+  themselves, three times over, plus :data:`SPARE` of all columns. This finds an
+  error that is large somewhere.
 * **Bias.** The signed difference averaged over the other columns, level by level,
   relative to the field's mean size. Rounding errors cancel there, so that an error
   far too small to see in any one column shows. Columns that could move by more than
@@ -40,7 +40,7 @@ TIPPED = 3e-2
 #: Accepted multiple of what the disturbed runs do.
 MARGIN = 3.0
 #: Fraction of columns that may stray in any case.
-SPARE = 0.005
+SPARE = 0.01
 #: Bias that counts as none: float32 sums of terms in another order, in a step where
 #: some twenty kernels add to the same tendency.
 BIAS = 2e-5
@@ -115,8 +115,8 @@ class Noise:
 
     def __init__(self, reference: Any, disturbed: Sequence[Any],
                  grid: tuple[int, int], *, margin: float = MARGIN,
-                 spare: float = SPARE, least_bias: float = BIAS) -> None:
-        self.grid, self.margin, self.spare = grid, margin, spare
+                 least_bias: float = BIAS) -> None:
+        self.grid, self.margin = grid, margin
         self.least_bias = least_bias
         self.reference = named(reference)
         runs = [named(run) for run in disturbed]
@@ -198,7 +198,7 @@ class Noise:
                           if fnmatch.fnmatch(name, pattern)]
                 fields.append(Field(
                     name, stray,
-                    max([int(self.spare * len(difference[0])) + 2 * self.stray[name],
+                    max([int(SPARE * len(difference[0])) + 3 * self.stray[name],
                          *(limit.stray for limit in limits)]),
                     bias, max([self.least_bias, self.margin * self.bias[name],
                                *(limit.bias for limit in limits)])))
