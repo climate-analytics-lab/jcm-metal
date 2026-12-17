@@ -56,6 +56,11 @@ Derivatives, sharded runs and other compositions use jcm's own loop.
 - **Agreement with jcm** is checked in the CPU emulator, on a synthetic T21 model in
   which every process is active: each kernel alone, all together, and all but one, for
   one step and for twelve steps of the run loop.
+- **At T63**, `python -m jcm.main +configuration=t63-echam-jam` was run for three hours from a
+  spun-up January state with and without this package (emulated, float32), and with jcm alone
+  and gravity changed by one part in a million. The package changes the output as much as that
+  does: the median over 387 fields is 0.29 % of a field's RMS either way. The few fields that
+  differ more are residues: air without cloud water, modes without particles.
 - **Speed on a Mac has not been measured since the kernels moved here.** The code they come
   from ([jax-gcm#1283](https://github.com/climate-analytics-lab/jax-gcm/pull/1283)) ran
   `t63-echam-jam` at 106 simulated days per hour on a 10-core Apple M4, against 2.3 for
