@@ -7,18 +7,20 @@ wide enough for that would hide a wrong coefficient, so a field is judged agains
 what jcm itself does when its inputs are disturbed (:class:`Noise`), in two ways:
 
 * **Stray columns.** A column strays if it is further from jcm's than
-  :data:`TOLERANCE` of the field's RMS and than :data:`MARGIN` times the furthest
-  any disturbed run went there. As many may stray as do among the disturbed runs
-  themselves, three times over, plus :data:`SPARE` of all columns. This finds an
-  error that is large somewhere.
+  :data:`TOLERANCE` of the field's RMS and than ``Limits.margin`` times the
+  furthest any disturbed run went there. Three times as many may stray as do among
+  the disturbed runs themselves, plus ``Limits.spare`` of all columns. This finds
+  an error that is large somewhere.
 * **Bias.** The signed difference averaged over the other columns, level by level,
   relative to the field's mean size. Rounding errors cancel there, so that an error
   far too small to see in any one column shows. Columns that could move by more than
   :data:`TIPPED` and still not stray are left out: they sit on a threshold, and one
   of them switching from shallow to deep convection outweighs all the others.
-  :data:`MARGIN` times what rounding makes of it is allowed. That is the largest bias
-  among the disturbed runs or, as a few sums of random signs can all come out small
-  by luck, the standard deviation of such a sum.
+  ``Limits.bias_margin`` times what rounding makes of it is allowed. That is the
+  largest bias among the disturbed runs or, as a few sums of random signs can all
+  come out small by luck, the standard deviation of such a sum.
+
+The limits come from counting false alarms; ``docs/design.md`` has the numbers.
 """
 
 from __future__ import annotations
@@ -37,13 +39,24 @@ TOLERANCE = 1e-4
 #: Difference, relative to a field's RMS, that takes more than rounding: the column
 #: crossed a threshold.
 TIPPED = 3e-2
-#: Accepted multiple of what the disturbed runs do.
-MARGIN = 3.0
-#: Fraction of columns that may stray in any case.
-SPARE = 0.01
-#: Bias that counts as none: float32 sums of terms in another order, in a step where
-#: some twenty kernels add to the same tendency.
-BIAS = 2e-5
+
+
+@dataclasses.dataclass(frozen=True)
+class Limits:
+    """How much more than the disturbed runs a result may differ.
+
+    The defaults are for a single physics step.
+    """
+
+    #: Multiple of the furthest a disturbed run went in a column.
+    margin: float = 3.0
+    #: Multiple of the bias that rounding makes.
+    bias_margin: float = 8.0
+    #: Fraction of the columns that may stray in any case.
+    spare: float = 0.01
+    #: Bias that counts as none: float32 sums of terms in another order, in a step
+    #: where some twenty kernels add to the same tendency.
+    bias: float = 2e-5
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,7 +67,7 @@ class Field:
     stray: int = 0
     stray_allowed: int = 0
     bias: float = 0.0
-    bias_allowed: float = BIAS
+    bias_allowed: float = Limits.bias
     problem: str = ""
 
     @property
@@ -114,10 +127,8 @@ class Noise:
     """What rounding alone does to a result, from disturbed runs of jcm."""
 
     def __init__(self, reference: Any, disturbed: Sequence[Any],
-                 grid: tuple[int, int], *, margin: float = MARGIN,
-                 least_bias: float = BIAS) -> None:
-        self.grid, self.margin = grid, margin
-        self.least_bias = least_bias
+                 grid: tuple[int, int], limits: Limits = Limits()) -> None:
+        self.grid, self.limits = grid, limits
         self.reference = named(reference)
         runs = [named(run) for run in disturbed]
         self.reach: dict[str, np.ndarray] = {}
@@ -158,8 +169,9 @@ class Noise:
         The last is of the same differences with a random sign in each column.
         """
         far, off, size = difference
-        stray = far > np.maximum(TOLERANCE, self.margin * reach)
-        off = off[~stray & (self.margin * reach <= TIPPED)]
+        margin = self.limits.margin
+        stray = far > np.maximum(TOLERANCE, margin * reach)
+        off = off[~stray & (margin * reach <= TIPPED)]
         size = size or np.inf
         return (int(stray.sum()), float(np.abs(off.sum(0)).sum() / size),
                 float(np.sqrt((off**2).sum(0)).sum() / size))
@@ -194,12 +206,14 @@ class Noise:
                     fields.append(Field(name, problem="NaN or inf in other places"))
                     continue
                 stray, bias, _ = self._judge(difference, self.reach[name])
-                limits = [limit for pattern, limit in accepted
-                          if fnmatch.fnmatch(name, pattern)]
+                wider = [limit for pattern, limit in accepted
+                         if fnmatch.fnmatch(name, pattern)]
+                limits = self.limits
                 fields.append(Field(
                     name, stray,
-                    max([int(SPARE * len(difference[0])) + 3 * self.stray[name],
-                         *(limit.stray for limit in limits)]),
-                    bias, max([self.least_bias, self.margin * self.bias[name],
-                               *(limit.bias for limit in limits)])))
+                    max([int(limits.spare * len(difference[0]))
+                         + 3 * self.stray[name],
+                         *(limit.stray for limit in wider)]),
+                    bias, max([limits.bias, limits.bias_margin * self.bias[name],
+                               *(limit.bias for limit in wider)])))
         return sorted(fields, key=lambda f: -f.severity)

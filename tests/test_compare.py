@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from jcm_metal.mirror.registry import Accepted
-from jcm_metal.parity.compare import BIAS, Noise
+from jcm_metal.parity.compare import Limits, Noise
 
 GRID = (64, 32)
 
@@ -88,8 +88,8 @@ def test_a_shift_between_levels_is_a_bias(world):
     """Nothing is lost from the column, but it is in the wrong place."""
     x, noise, _ = world
     result = _plume(x)
-    result["smooth"][8:20] *= np.float32(1 + 3 * BIAS)
-    result["smooth"][20:32] *= np.float32(1 - 3 * BIAS)
+    result["smooth"][8:20] *= np.float32(1 + 3 * Limits.bias)
+    result["smooth"][20:32] *= np.float32(1 - 3 * Limits.bias)
     worst = _worst(noise, result)
     assert worst.name == "smooth" and worst.stray == 0 and worst.severity > 1
 
@@ -129,7 +129,7 @@ def test_wider_limits_accept_more(world):
     wrong = _plume(x)
     wrong["smooth"] = wrong["smooth"] * np.float32(1 + 5e-5)
     assert _worst(Noise(_plume(x), runs, GRID), wrong).severity > 1
-    wide = Noise(_plume(x), runs, GRID, margin=10.0, least_bias=1e-4)
+    wide = Noise(_plume(x), runs, GRID, Limits(margin=10.0, bias_margin=10.0, bias=1e-4))
     assert _worst(wide, wrong).severity <= 1
 
 

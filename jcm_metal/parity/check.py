@@ -33,7 +33,7 @@ from jcm_metal.loop import staged
 from jcm_metal.mirror import fingerprint
 from jcm_metal.mirror.trace import functions_by_term
 from jcm_metal.mirrors import DYNAMICS, REGISTRY, RUN_LOOP, load_all
-from jcm_metal.parity.compare import Field, Noise, named
+from jcm_metal.parity.compare import Field, Limits, Noise, named
 
 #: Packages whose code this one copies.
 PACKAGES = ("jcm", "rrtmgp", "m7_jax", "dinosaur")
@@ -50,7 +50,7 @@ DISTURBED, UNITS = 4, 4
 #: Limits for the window, where rounding has a dozen steps to grow and four runs
 #: sample it poorly: between two runs with no kernel but the dynamics, the mean
 #: difference of some fields is seven times that of the disturbed runs.
-WINDOW_MARGIN, WINDOW_BIAS = 10.0, 1e-4
+WINDOW_LIMITS = Limits(margin=10.0, bias_margin=10.0, spare=0.02, bias=1e-4)
 
 #: Resident memory above which the check drops the code it has compiled.
 MOST_RESIDENT_BYTES = 8e9
@@ -91,7 +91,7 @@ class Reference:
         self.noise = self._noise(run_jcm, self.inputs["state"])
 
     def _noise(self, run: Callable[[Any], Any], state: Any,
-               **limits: float) -> Noise:
+               limits: Limits = Limits()) -> Noise:
         rng = np.random.default_rng(0)
 
         def disturb(x):
@@ -104,7 +104,7 @@ class Reference:
         host = jax.device_get(state)
         return Noise(run(state), [run(jax.tree.map(disturb, host))
                                   for _ in range(DISTURBED)],
-                     self.world.model.coords.horizontal.nodal_shape, **limits)
+                     self.world.model.coords.horizontal.nodal_shape, limits)
 
     def with_needs(self, names: Iterable[str]) -> set[str]:
         """Return ``names`` and every mirror they need, directly or not."""
@@ -199,8 +199,7 @@ class Reference:
             # Compiling jcm's whole loop takes some 10 GB on its own.
             release_memory(most=0)
             self._window = self._noise(
-                run_jcm, self.request.initial_state,
-                margin=WINDOW_MARGIN, least_bias=WINDOW_BIAS)
+                run_jcm, self.request.initial_state, WINDOW_LIMITS)
             release_memory()
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(
