@@ -43,7 +43,12 @@ def parity(args: argparse.Namespace) -> int:
 
     print("building the test world ...", flush=True)
     built = world.build(cache_dir=args.cache)
+    print("running jcm's own physics step ...", flush=True)
     reference = check.Reference(built)
+    worst = max(reference.noise, key=reference.noise.get, default=None)
+    if worst is not None:
+        print(f"rounding of jcm's own code compiled in other pieces: up to "
+              f"{reference.noise[worst]:.1e} ({worst})", flush=True)
     names = args.only or sorted(reference.present)
     unknown = set(names) - set(reference.present)
     if unknown:
@@ -64,7 +69,8 @@ def parity(args: argparse.Namespace) -> int:
         combinations |= {f"all but {name}": reference.without(*failed, name)
                          for name in names if name in together}
     broken = [label for label, group in combinations.items()
-              if _round(reference, label, group, args) is None]
+              for window in (False, True)
+              if _round(reference, label, group, args, window) is None]
     if args.write_lock and broken:
         print("lock not written: the mirrors do not agree in combination")
     elif args.write_lock:
@@ -72,29 +78,31 @@ def parity(args: argparse.Namespace) -> int:
     return 1 if failed or broken else 0
 
 
-def _round(reference, label: str, group: set[str], args) -> float | None:
+def _round(reference, label: str, group: set[str], args,
+           window: bool = False) -> float | None:
     """Check the mirrors ``group`` in use together and print the outcome.
 
-    Returns the worst field's error, or ``None`` if it is too large.
+    One physics step, or with ``window`` the run loop over a dozen. Returns the worst field's error, or ``None`` if it is too large.
     """
     from jcm_metal.parity import check
 
+    label += " over 12 steps" if window else ""
     try:
-        fields = reference.check(group)
+        wrong, fields = (reference.check_window if window
+                         else reference.check)(group)
     except Exception as error:  # noqa: BLE001 - report it and go on
         if args.verbose:
             raise
         print(f"ERROR   {label}: {type(error).__name__}: {error}", flush=True)
         return None
-    worst = fields[0].error if fields else 0.0
-    good = worst <= check.TOLERANCE
+    worst = fields[0] if fields else check.Field("every field equal", 0.0, 0.0)
     needs = sorted(reference.with_needs(group) - group)
-    print(f"{'ok     ' if good else 'DIFFERS'} {label}: worst relative rms "
-          f"{worst:.1e}" + (f" (with {', '.join(needs)})" if needs else ""),
-          flush=True)
-    for field in fields[:args.fields if not good or args.verbose else 0]:
+    print(f"{'DIFFERS' if wrong else 'ok     '} {label}"
+          + (f" (with {', '.join(needs)})" if needs else "")
+          + f": worst {worst.name}, relative rms {worst.error:.1e}", flush=True)
+    for field in (fields if args.verbose else wrong)[:args.fields]:
         print("        ", field)
-    return worst if good else None
+    return None if wrong else worst.error
 
 
 def _write_lock(built, errors) -> None:
@@ -137,7 +145,6 @@ def parameters(args: argparse.Namespace) -> int:
 
 def status(_args: argparse.Namespace) -> int:
     """Report which mirrors are current."""
-    import jcm_metal.parity.check  # noqa: F401 - registers what the loop relies on
     from jcm_metal.mirrors import load_all
 
     registry = load_all()

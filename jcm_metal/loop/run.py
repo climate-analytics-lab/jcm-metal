@@ -1820,8 +1820,10 @@ def _integrate(model: Any, request: Any) -> tuple:
     # With no snapshots or observers to read the per-step values, the kernels
     # that can accumulate their pure-output 3-D diagnostics on the GPU do so
     # and hand over the frame mean once; the placeholders stand in the carry.
+    # A term whose mirror has stepped aside would read the placeholders.
     use_mlx_out3d_defer = (
         output_averages and not have_snapshots and not have_observers
+        and selection.complete
     )
     mlx_out3d_placeholders: dict[str, Any] | None = None
     mlx_ph_ids: frozenset[int] = frozenset()
@@ -1867,7 +1869,7 @@ def _integrate(model: Any, request: Any) -> tuple:
                 else int(np.asarray(rs_v).reshape(-1)[0])
             )
         vd_init = ps.get("vertical_diffusion")
-        if vd_init is not None:
+        if vd_init is not None and selection.uses("TteTkeVerticalDiffusion"):
             prev_tke_thv_mx = mx.stack(
                 [
                     mx.array(
@@ -1905,12 +1907,17 @@ def _integrate(model: Any, request: Any) -> tuple:
                     .astype(np.float32, copy=False)
                 )
                 if sync_x0_names:
+                    # The anchor holds the tracers a term declared; the
+                    # other rows (the dycore's coupled condensates) are only
+                    # read through a term's own names, so the current state
+                    # stands in for them.
                     s_rows = [
                         mx.array(
                             np.array(
                                 pps_init["specific_humidity"]
                                 if nm == "specific_humidity"
-                                else pps_init["tracers"][nm],
+                                else pps_init["tracers"].get(
+                                    nm, initial_state.tracers[nm]),
                                 copy=False,
                             )
                             .reshape(nlev, ncols)
@@ -2004,7 +2011,7 @@ def _integrate(model: Any, request: Any) -> tuple:
             )
             prev_conv_raw_mx = mlx_bridge.get("next_conv_raw_mx")
             prev_kh_mx = mlx_bridge.get("next_kh_mx")
-            prev_tke_thv_mx = mlx_bridge.get("next_tke_thv_mx", prev_tke_thv_mx)
+            prev_tke_thv_mx = mlx_bridge.get("next_tke_thv_mx")
             pstate_verify = pstate_notr.copy(
                 tracers={
                     nonneg_tr_names[i]: nn_3d_tup[i]

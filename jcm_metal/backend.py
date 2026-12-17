@@ -26,9 +26,13 @@ class MetalBackend:
         if reason is not None:
             return reason
         from jcm_metal.loop import run
-        from jcm_metal.mirrors import load_all
+        from jcm_metal.mirrors import DYNAMICS, REGISTRY, RUN_LOOP, load_all
 
         load_all()
+        for name in (RUN_LOOP, DYNAMICS):
+            usable, stale = REGISTRY.usable(name)
+            if not usable:
+                return f"{name}: {stale}"
         return run.unsupported_reason(model, request)
 
     def run(self, model: Any, request: Any) -> tuple:

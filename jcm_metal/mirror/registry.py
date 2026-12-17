@@ -15,10 +15,11 @@ wrote it:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import weakref
-from typing import Any, ClassVar, Iterable
+from typing import Any, ClassVar, Iterable, Iterator
 
 import jax
 import numpy as np
@@ -94,6 +95,19 @@ class Selection:
         return None if mirror is None else mirror.name
 
     @property
+    def complete(self) -> bool:
+        """Whether every term that has a mirror runs as one.
+
+        Only then may a mirror keep a result to itself on the grounds that the
+        terms known to read it are mirrors too.
+        """
+        return not self.skipped
+
+    def uses(self, name: str) -> bool:
+        """Return whether the mirror ``name`` is in use."""
+        return any(mirror.name == name for mirror in self.mirrors.values())
+
+    @property
     def term_names(self) -> frozenset[str]:
         """The names of the terms that run as mirrors."""
         return frozenset(m.term.name for m in self.mirrors.values())
@@ -142,7 +156,7 @@ class Registry:
         if changed:
             shown = ", ".join(changed[:4])
             more = f" and {len(changed) - 4} more" if len(changed) > 4 else ""
-            return f"jcm changed since they were compared: {shown}{more}"
+            return f"not the jcm it was compared with: {shown}{more}"
         return None
 
     def _pinned_reason(self, name: str, term: Any) -> str | None:
@@ -180,6 +194,19 @@ class Registry:
         if key not in cached:
             cached[key] = self._select(physics, *key)
         return cached[key]
+
+    @contextlib.contextmanager
+    def using(self, physics: Any, selection: Selection) -> Iterator[None]:
+        """Have :meth:`select` answer ``selection`` for ``physics`` meanwhile."""
+        choices, default = self._selections.setdefault(physics, {}), (frozenset(), True)
+        previous = choices.pop(default, None)
+        choices[default] = selection
+        try:
+            yield
+        finally:
+            del choices[default]
+            if previous is not None:
+                choices[default] = previous
 
     def _select(self, physics: Any, disabled: frozenset[str],
                 verified: bool) -> Selection:

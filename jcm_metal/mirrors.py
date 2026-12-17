@@ -16,6 +16,11 @@ REGISTRY = Registry(Lock(Path(__file__).with_name("reference.lock.json")),
                     STALE_VARIABLE)
 register = REGISTRY.register
 
+#: Lock names of the jcm code copied outside any term: the time loop, and the
+#: semi-Lagrangian step of the dynamics.
+RUN_LOOP = REGISTRY.rely_on("RunLoop")
+DYNAMICS = REGISTRY.rely_on("SemiLagrangianStep")
+
 
 class TermMirror(_registry.TermMirror):
     """A jcm term's Metal kernel, as :mod:`jcm_metal.loop.staged` runs it.

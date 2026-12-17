@@ -22,7 +22,6 @@ import weakref
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax import nnx
 
 from jcm.forcing import ForcingData
 from jcm.physics.budget_gauge import CARRY_KEY as _BUDGET_CARRY_KEY, gauge_aerosol_budget
@@ -894,30 +893,6 @@ def _get_exit_reshape_partial_jit(
     return _reshape
 
 
-def _split_block_terms(selection: Selection, block_terms: tuple[Any, ...]):
-    block_ids = tuple(id(t) for t in block_terms)
-    splits = _scoped(selection, "split")
-    cached = splits.get(block_ids)
-    if cached is not None:
-        return cached
-    specs = []
-    is_nnx = []
-    mod_states = []
-    for t in block_terms:
-        if isinstance(t, nnx.Module):
-            gdef, mstate = nnx.split(t)
-            specs.append(gdef)
-            is_nnx.append(True)
-            mod_states.append(mstate)
-        else:
-            specs.append(t)
-            is_nnx.append(False)
-            mod_states.append(None)
-    res = (block_ids, tuple(specs), tuple(is_nnx), tuple(mod_states))
-    splits[block_ids] = res
-    return res
-
-
 def _finalize_inside_jit(
     vec_state: PhysicsState,
     acc_u: jax.Array,
@@ -981,18 +956,23 @@ def _finalize_inside_jit(
 
 def _get_or_compile_jax_block(
     selection: Selection,
-    block_ids: tuple[int, ...],
-    specs: tuple[Any, ...],
-    is_nnx: tuple[bool, ...],
+    terms: tuple[Any, ...],
     tracer_keys: tuple[str, ...],
     dt_seconds: float,
     band_config: Any,
     in_treedef: Any,
     sample_args: tuple[Any, ...] | None,
-) -> tuple[Any, tuple[int, ...]] | None:
+) -> tuple[Any, tuple[int, ...], tuple[int, ...]] | None:
+    """Compile ``terms``, which run as jcm's own code, into one function.
+
+    Returns the function, the tracers whose running tendency it reads and those
+    whose value it reads; ``None`` if it is not compiled yet and there are no
+    ``sample_args`` to compile it for. Like jcm's own loop it closes over the
+    terms, so their parameters are concrete while it is traced.
+    """
+    block_ids = tuple(id(t) for t in terms)
     key = (
         block_ids,
-        is_nnx,
         tracer_keys,
         dt_seconds,
         band_config,
@@ -1004,7 +984,6 @@ def _get_or_compile_jax_block(
         return cached
 
     def _raw_block(
-        mod_states,
         vec_state_notr: PhysicsState,
         state_tr_tup: tuple[jax.Array, ...],
         acc_u: jax.Array,
@@ -1027,7 +1006,7 @@ def _get_or_compile_jax_block(
             "_dt_seconds": dt_seconds,
             "_band_config": band_config,
         }
-        for idx_t, spec_t in enumerate(specs):
+        for term in terms:
             run_tracers = {
                 nm: (
                     acc_tr_tup[i]
@@ -1043,12 +1022,7 @@ def _get_or_compile_jax_block(
                 "specific_humidity": cur_q,
                 "tracers": run_tracers,
             }
-            term_fn = (
-                nnx.merge(spec_t, mod_states[idx_t])
-                if is_nnx[idx_t]
-                else spec_t
-            )
-            tend, diag = term_fn(vstate, diag, forcing, terrain)
+            tend, diag = term(vstate, diag, forcing, terrain)
             for nm, td in tend.tracers.items():
                 if nm in delta_tr:
                     prev_d = delta_tr[nm]
@@ -1076,8 +1050,8 @@ def _get_or_compile_jax_block(
     compiled = _compile_pruned_runner(
         _raw_block,
         sample_args,
-        acc_tr_arg_pos=7,
-        state_tr_arg_pos=2,
+        acc_tr_arg_pos=6,
+        state_tr_arg_pos=1,
         n_tracers=len(tracer_keys),
     )
     blocks[key] = compiled
@@ -1152,7 +1126,9 @@ def _step_settings(physics: Any, selection: Selection) -> dict[str, Any]:
 
     The ``*_jax_readers`` are the names of the terms that read a kernel's
     result as a JAX array. A kernel with no such reader keeps the result on the
-    GPU and puts zeros of the right shape in the diagnostics.
+    GPU and puts zeros of the right shape in the diagnostics. That is only done
+    with every mirror in use: a model in which some have stepped aside runs
+    slower, and needs no analysis of who reads what.
     """
     names = {id(t): getattr(t, "name", "") for t in physics.terms}
 
@@ -1162,7 +1138,10 @@ def _step_settings(physics: Any, selection: Selection) -> dict[str, Any]:
         return bool(declared.intersection(keys))
 
     def readers(*keys, after=()):
-        found = []
+        # A term that could run as a kernel and does not reads whatever it
+        # likes, and so may the terms that usually take its results from the
+        # GPU: everything is handed back then.
+        found = sorted(selection.skipped)
         for term in after or physics.terms:
             mirror = selection.get(term)
             if mirror is not None:
@@ -1192,7 +1171,7 @@ def _step_settings(physics: Any, selection: Selection) -> dict[str, Any]:
         "conv_jax_readers": (readers("convection", after=after_convection)
                              if after_convection else ()),
         # Convection need not publish the state it leaves if no one reads it.
-        "skip_post_conv_thermo": not any(
+        "skip_post_conv_thermo": selection.complete and not any(
             declares(t, "thermo_run") for t in after_convection),
         "fuse_hines_into_sso": bool(gravity_waves),
     }
@@ -1313,6 +1292,11 @@ def compute_tendencies(
         if "prev_tke_thv_mx" in mlx_ctx:
             mlx_ctx["tke_mx"] = mlx_ctx["prev_tke_thv_mx"][0]
 
+    if "rad_step_int" not in mlx_ctx and "radiation" in dyn_diag:
+        # The run loop counts steps on the host; a step by itself reads it here.
+        mlx_ctx["rad_step_int"] = int(
+            np.asarray(dyn_diag["radiation"].step).reshape(-1)[0])
+
     if has_dycore:
         dyn_diag["_dycore_fields"] = dycore_cols
 
@@ -1371,18 +1355,16 @@ def compute_tendencies(
             run_mirror(selection.get(stage[2]).run_fused, vdiff_term=stage[1])
             continue
 
-        block_ids, specs, is_nnx, mod_states = _split_block_terms(
-            selection, stage[1])
+        _, terms = stage
 
         def block_args():
-            return (mod_states, vec_state_notr, state_tr_tup, acc_u, acc_v,
+            return (vec_state_notr, state_tr_tup, acc_u, acc_v,
                     acc_t, acc_q, tuple(acc_tr_list), dyn_diag, forcing, terrain)
 
         def lookup(sample_args=None):
             return _get_or_compile_jax_block(
-                selection=selection, block_ids=block_ids, specs=specs,
-                is_nnx=is_nnx, tracer_keys=tracer_keys, dt_seconds=dt_seconds,
-                band_config=band_config,
+                selection=selection, terms=terms, tracer_keys=tracer_keys,
+                dt_seconds=dt_seconds, band_config=band_config,
                 in_treedef=jax.tree_util.tree_structure(block_args()),
                 sample_args=sample_args)
 
