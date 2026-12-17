@@ -34,7 +34,12 @@ class Physics(nnx.Module):
         self.terms = nnx.List([Term(), Term()])
 
     def compute_tendencies(self, x):
-        return {}, {str(i): term(x) for i, term in enumerate(self.terms)}
+        return {}, _with_level({str(i): term(x) for i, term in enumerate(self.terms)})
+
+
+def _with_level(fields):
+    """Add a whole-number field, like the level of a cloud top."""
+    return {**fields, "level": (2 * fields["0"]).astype(int)}
 
 
 class Mirror:
@@ -63,8 +68,8 @@ def reference(monkeypatch):
                                get=lambda term: mirrors.get(id(term)))
 
     def run(selection):
-        return {str(i): np.asarray((selection.get(term) or term)(x))
-                for i, term in enumerate(physics.terms)}
+        return _with_level({str(i): np.asarray((selection.get(term) or term)(x))
+                            for i, term in enumerate(physics.terms)})
 
     base = jax.device_get(physics.compute_tendencies(x)[1])
     nudged = [{k: np.nextafter(v, np.float32(sign)) for k, v in base.items()}
@@ -77,7 +82,7 @@ def reference(monkeypatch):
 
 def test_the_verdict_on_each_kind_of_parameter(reference):
     verdicts = dict(parameters.audit(reference, "Term0"))
-    assert verdicts.pop("offset").startswith("differs in 0:")
+    assert verdicts.pop("offset").startswith("differs in ")
     assert verdicts == {"gain": parameters.FOLLOWS,
                         "unread": parameters.NO_EFFECT}
 

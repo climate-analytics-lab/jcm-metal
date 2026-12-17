@@ -48,8 +48,8 @@ def _verdict(noise: Any, declared: dict[str, Any], jcm: dict[str, np.ndarray],
     base = noise.reference
 
     def responded(name):
-        if name not in mirror or base[name].dtype.kind != "f":
-            return base[name]
+        if name not in mirror or base[name].dtype.kind not in "iuf":
+            return mirror.get(name, base[name])
         return (base[name].astype(np.float64) + mirror[name] - mirror_base[name]
                 ).astype(base[name].dtype)
 

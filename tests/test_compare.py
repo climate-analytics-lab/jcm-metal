@@ -72,6 +72,18 @@ def test_a_column_that_rounding_tips_is_no_bias():
     assert _worst(noise, {"f": also}).bias == pytest.approx(5e-5, rel=0.1)
 
 
+def test_the_limit_on_bias_is_not_left_to_luck():
+    """In a residual, where all else cancels, only rounding is left to sum."""
+    rng = np.random.default_rng(3)
+    limits, spread = [], 0.002
+    for _ in range(50):
+        rounding = rng.normal(0, spread, (5, *GRID)).astype(np.float32)
+        noise = Noise({"f": np.ones(GRID, np.float32)},
+                      [{"f": 1 + r} for r in rounding[:4]], GRID)
+        limits.append(_worst(noise, {"f": 1 + rounding[4]}).bias_allowed)
+    assert min(limits) > 2.5 * spread / np.sqrt(np.prod(GRID))
+
+
 def test_a_shift_between_levels_is_a_bias(world):
     """Nothing is lost from the column, but it is in the wrong place."""
     x, noise, _ = world

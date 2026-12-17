@@ -16,6 +16,9 @@ what jcm itself does when its inputs are disturbed (:class:`Noise`), in two ways
   far too small to see in any one column shows. Columns that could move by more than
   :data:`TIPPED` and still not stray are left out: they sit on a threshold, and one
   of them switching from shallow to deep convection outweighs all the others.
+  :data:`MARGIN` times what rounding makes of it is allowed. That is the largest bias
+  among the disturbed runs or, as a few sums of random signs can all come out small
+  by luck, the standard deviation of such a sum.
 """
 
 from __future__ import annotations
@@ -131,8 +134,8 @@ class Noise:
             # Each disturbed run judged against the others.
             judged = [self._judge(off, np.delete(far, i, 0).max(0))
                       for i, off in enumerate(offs)]
-            self.stray[name] = max(stray for stray, _ in judged)
-            self.bias[name] = max(bias for _, bias in judged)
+            self.stray[name] = max(stray for stray, _, _ in judged)
+            self.bias[name] = max(max(bias, chance) for _, bias, chance in judged)
 
     def _difference(self, want: np.ndarray, got: np.ndarray):
         """Return the distance per column, the differences and the total size."""
@@ -149,11 +152,17 @@ class Noise:
             far = np.where(furthest > 0, furthest / rms, 0.0)
         return far, off, np.abs(want).sum()
 
-    def _judge(self, difference, reach: np.ndarray) -> tuple[int, float]:
+    def _judge(self, difference, reach: np.ndarray) -> tuple[int, float, float]:
+        """Return the stray columns, the bias, and the bias chance would make.
+
+        The last is of the same differences with a random sign in each column.
+        """
         far, off, size = difference
         stray = far > np.maximum(TOLERANCE, self.margin * reach)
-        bias = np.abs(off[~stray & (self.margin * reach <= TIPPED)].sum(0)).sum()
-        return int(stray.sum()), float(bias / size) if size else 0.0
+        off = off[~stray & (self.margin * reach <= TIPPED)]
+        size = size or np.inf
+        return (int(stray.sum()), float(np.abs(off.sum(0)).sum() / size),
+                float(np.sqrt((off**2).sum(0)).sum() / size))
 
     def compare(self, result: Any, skip: Sequence[str] = (),
                 accepted: Sequence[tuple[str, Accepted]] = (),
@@ -184,7 +193,7 @@ class Noise:
                 if difference is None:
                     fields.append(Field(name, problem="NaN or inf in other places"))
                     continue
-                stray, bias = self._judge(difference, self.reach[name])
+                stray, bias, _ = self._judge(difference, self.reach[name])
                 limits = [limit for pattern, limit in accepted
                           if fnmatch.fnmatch(name, pattern)]
                 fields.append(Field(

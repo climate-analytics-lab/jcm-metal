@@ -1,7 +1,7 @@
 {
  "compared_with": {
   "jcm": "not installed as a distribution",
-  "rrtmgp": "0.8.0",
+  "rrtmgp": "0.9.0",
   "m7_jax": "0.2.0",
   "dinosaur": "1.5.1"
  },
@@ -13,12 +13,12 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:PhysicsTendency.zeros": "f1b1293accae"
    },
+   "follows": [],
    "settings": {
     "_n_bnd_lw": 16,
     "_n_bnd_sw": 14
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": []
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "AnthropogenicEmissions": {
    "reference": {
@@ -49,12 +49,6 @@
     "jcm.physics.aerosol.jam.tracer_layout:number_name": "1568fa9c9885",
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
-   "settings": {
-    "_sector_policy": "sha256:66d78508be0f",
-    "_so2_to_so4_mass": 1.4994677305221558,
-    "_spec": "sha256:17b08c031d93"
-   },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
    "follows": [
     "params.anthropogenic_bc_scale",
     "params.anthropogenic_oc_scale",
@@ -68,7 +62,13 @@
     "params.injection_thickness",
     "params.scale",
     "params.so4_primary_fraction"
-   ]
+   ],
+   "settings": {
+    "_sector_policy": "sha256:66d78508be0f",
+    "_so2_to_so4_mass": 1.4994677305221558,
+    "_spec": "sha256:17b08c031d93"
+   },
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "AqueousSulfur": {
    "reference": {
@@ -106,6 +106,9 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
+   "follows": [
+    "params.rate_scale"
+   ],
    "settings": {
     "_aqueous_modes": [
      "as",
@@ -128,10 +131,7 @@
     ],
     "_spec": "sha256:17b08c031d93"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
-   "follows": [
-    "params.rate_scale"
-   ]
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
   },
   "CAMDryDeposition": {
    "reference": {
@@ -167,12 +167,14 @@
    "settings": {
     "_spec": "sha256:17b08c031d93",
     "_split_fluxes": false,
-    "params.acc_scale": 1.0,
-    "params.u_star_default": 0.30000001192092896,
-    "params.z0": 9.999999747378752e-05,
-    "params.z_ref": 10.0
+    "params.u_star_default": 0.30000001192092896
    },
-   "closest_to_failing": "turb_dry_du: 0 stray columns (10 allowed), bias 1.4e-07 (2.0e-05 allowed)"
+   "closest_to_failing": "turb_dry_du: 0 stray columns (10 allowed), bias 1.4e-07 (2.0e-05 allowed)",
+   "follows": [
+    "params.acc_scale",
+    "params.z0",
+    "params.z_ref"
+   ]
   },
   "ConvectiveTracerTransport": {
    "reference": {
@@ -194,12 +196,14 @@
    },
    "settings": {
     "_csr_conv": "sha256:999826b68a1b",
-    "_tracer_names": "sha256:ce0ce7bd291f",
-    "params.conv_scav_scale": 1.5868195295333862,
-    "params.csr_conv": "sha256:999826b68a1b",
-    "params.transport_scale": 1.0
+    "_tracer_names": "sha256:ce0ce7bd291f"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.conv_scav_scale",
+    "params.csr_conv",
+    "params.transport_scale"
+   ]
   },
   "DmsEmissions": {
    "reference": {
@@ -217,10 +221,12 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9"
    },
    "settings": {
-    "_spec": "sha256:17b08c031d93",
-    "params.flux_scale": 1.1539993286132812
+    "_spec": "sha256:17b08c031d93"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.flux_scale"
+   ]
   },
   "DustEmissions": {
    "reference": {
@@ -315,30 +321,13 @@
      1.15745210647583
     ],
     "_spec": "sha256:17b08c031d93",
-    "params.a_rnolds": 1331.64697265625,
     "params.aeff": 0.3499999940395355,
-    "params.b_rnolds": 0.38194000720977783,
-    "params.d_thrsld": 2.3099998998077353e-06,
     "params.east_asia": 2,
     "params.fecan_moisture": false,
-    "params.flux_scale": 1.0,
-    "params.ndurough": 0.0010000000474974513,
-    "params.nduscale_reg": [
-     0.995408833026886,
-     0.995408833026886,
-     0.995408833026886,
-     0.995408833026886,
-     0.995408833026886,
-     0.995408833026886,
-     0.995408833026886,
-     0.995408833026886
-    ],
     "params.r_dust_lai": 0.10000000149011612,
     "params.r_dust_scz0": 1.0,
-    "params.r_dust_umin": 21.0,
     "params.r_dust_z0min": 9.999999747378752e-06,
     "params.r_dust_z0s": 0.0010000000474974513,
-    "params.soil_table": "sha256:4d40b9cfef45",
     "params.threshold_scale": [
      0.6000000238418579,
      1.0,
@@ -348,12 +337,22 @@
     ],
     "params.use_msg_source": true,
     "params.use_roughness_map": false,
-    "params.uth_coeff": 0.1289999932050705,
     "params.w0": 0.9900000095367432,
-    "params.x_rnolds": 1.5612280368804932,
     "params.xeff": 10.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.a_rnolds",
+    "params.b_rnolds",
+    "params.d_thrsld",
+    "params.flux_scale",
+    "params.ndurough",
+    "params.nduscale_reg",
+    "params.r_dust_umin",
+    "params.soil_table",
+    "params.uth_coeff",
+    "params.x_rnolds"
+   ]
   },
   "HamActivation": {
    "reference": {
@@ -475,14 +474,16 @@
      2.0
     ],
     "_spec": "sha256:17b08c031d93",
-    "params.aero_scale": 1.0,
     "params.fact_tke": 0.699999988079071,
     "params.fact_tke_lin_leaitch": 1.3300000429153442,
-    "params.w_min": 0.0,
-    "params.w_scale": 1.0,
-    "params.w_sigma_min": 0.049941278994083405
+    "params.w_min": 0.0
    },
-   "closest_to_failing": "tendency.tracers.qni: 0 stray columns (12 allowed), bias 7.5e-07 (6.2e-05 allowed)"
+   "closest_to_failing": "tendency.tracers.qni: 0 stray columns (12 allowed), bias 7.5e-07 (6.2e-05 allowed)",
+   "follows": [
+    "params.aero_scale",
+    "params.w_scale",
+    "params.w_sigma_min"
+   ]
   },
   "HamLutOpticsTerm": {
    "reference": {
@@ -535,7 +536,8 @@
     "_species_ni_550": [],
     "table_source": "jcm_built"
    },
-   "closest_to_failing": "_jam_optics.ssa_sw_per_band: 35 stray columns (52 allowed), bias 1.1e-07 (2.0e-05 allowed)"
+   "closest_to_failing": "_jam_optics.ssa_sw_per_band: 35 stray columns (52 allowed), bias 1.1e-07 (2.0e-05 allowed)",
+   "follows": []
   },
   "HinesGwd": {
    "reference": {
@@ -571,16 +573,18 @@
     "params.compute_heating": 1.0,
     "params.cutoff_altitude": 105000.0,
     "params.diffusion_efficiency": 0.5,
-    "params.heating_efficiency": 1.0,
-    "params.min_vertical_wavenumber": 9.999999747378752e-05,
-    "params.mol_diffusion_factor": 1.0,
-    "params.rms_launch_wind": 1.0,
-    "params.smoothing_coeff": 2.0,
-    "params.spectrum_width_factor": 0.30000001192092896,
-    "params.typical_horizontal_wavenumber": 4.999999873689376e-05,
-    "params.wave_amplitude_factor": 1.5
+    "params.mol_diffusion_factor": 1.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.heating_efficiency",
+    "params.min_vertical_wavenumber",
+    "params.rms_launch_wind",
+    "params.smoothing_coeff",
+    "params.spectrum_width_factor",
+    "params.typical_horizontal_wavenumber",
+    "params.wave_amplitude_factor"
+   ]
   },
   "IceNucleation": {
    "reference": {
@@ -634,7 +638,8 @@
     ],
     "_spec": "sha256:17b08c031d93"
    },
-   "closest_to_failing": "freezing_aerosol.dust_insoluble_accumulation: 0 stray columns (16 allowed), bias 4.0e-06 (3.0e-05 allowed)"
+   "closest_to_failing": "freezing_aerosol.dust_insoluble_accumulation: 0 stray columns (16 allowed), bias 4.0e-06 (3.0e-05 allowed)",
+   "follows": []
   },
   "Lohmann2MMicrophysics": {
    "reference": {
@@ -811,16 +816,10 @@
     "_spa_cap_smoothing": 1000000.0,
     "_spa_exponent": 0.550000011920929,
     "_spa_prefactor": 2000.0,
-    "params.activation_smoothing": 1000000.0,
     "params.aerosol_free_freezing": "AerosolFreeFreezing.LCCNCLIM",
-    "params.alfased_1": 63292.3984375,
     "params.alfased_2": 8.779999732971191,
-    "params.alfased_3": 329.75,
-    "params.betased_1": 0.572700023651123,
     "params.betased_2": 0.09539999812841415,
-    "params.betased_3": 0.3091000020503998,
     "params.cap": 0.6366197466850281,
-    "params.cauloc": 3.0,
     "params.ccnclim_fracbcinsol": 0.0,
     "params.ccnclim_fracbcsol": 0.041999999433755875,
     "params.ccnclim_fracduai": 0.09399999678134918,
@@ -829,60 +828,28 @@
     "params.ccnclim_rwetai": 2.590000036661877e-08,
     "params.ccnclim_rwetci": 7.970000126533705e-08,
     "params.ccnclim_rwetki": 1.0,
-    "params.ccraut": 19.845611572265625,
-    "params.ccraut_cdnc_expo": -1.7899999618530273,
-    "params.ccsaut": 95.0,
-    "params.ccwmin": 1.0000000116860974e-07,
-    "params.cdnc_min_fixed": 10.0,
     "params.cdnc_min_lower": 1000000.0,
     "params.cdnc_min_upper": 40000000.0,
-    "params.ceffmax": 150.0,
-    "params.ceffmin": 10.0,
     "params.cirrus_min_ice_radius": 1.0000000116860974e-07,
     "params.clc_min": 0.009999999776482582,
     "params.clmax": 0.5,
-    "params.clmin": 0.0,
-    "params.cn0s": 3000000.0,
-    "params.cons4": 5.10980946444306e-08,
-    "params.conv_effr2mvr": 0.8999999761581421,
     "params.cqtmin": 9.999999960041972e-13,
-    "params.crhoi": 500.0,
-    "params.crhosno": 100.0,
-    "params.cthomi": 238.14999389648438,
-    "params.cvtfall": 3.0,
     "params.d_epsilon": 1.0000000031710769e-30,
     "params.defaults_truncation": 21,
-    "params.eps": 1.1920928955078125e-07,
     "params.epsec": 9.999999960041972e-13,
-    "params.exm1_1": 1.4700000286102295,
-    "params.exp_1": -0.680272102355957,
-    "params.fact_PK": 0.008252999745309353,
-    "params.fact_coll_eff": 0.09000000357627869,
-    "params.fact_tke": 0.699999988079071,
-    "params.fall": 3.0,
-    "params.grav": 9.8100004196167,
-    "params.icemax": 10000000.0,
-    "params.icemin": 10.0,
     "params.immersion_coefficient_bc": 0.0029100000392645597,
-    "params.immersion_coefficient_dust": 32.29999923706055,
     "params.ldyn_cdnc_min": false,
-    "params.mi": 2.094395186794107e-12,
     "params.mi0_rcp": 999999995904.0,
     "params.n_aer_coarse": 0.5,
     "params.nic_cirrus": 2,
-    "params.pirho_rcp": 0.0003183098742738366,
-    "params.pow_PK": 2.4749999046325684,
     "params.rcd_vol_max": 1.8999999156221747e-05,
     "params.rhoice": 925.0,
-    "params.ri_vol_mean_1": 2.1660000459888806e-09,
     "params.ri_vol_mean_2": 4.263999997533574e-08,
     "params.sediment_inflow_at_own_speed": false,
     "params.sediment_inflow_hold_share": 0.009999999776482582,
     "params.sediment_inflow_speed_held": true,
     "params.sediment_mean_mass_cover_floor": false,
     "params.snow_collection_trace_hold": 9.99999993922529e-09,
-    "params.tmelt": 273.1499938964844,
-    "params.xsec": 1.0,
     "params_are_defaults": true,
     "provides": [
      "autoconv",
@@ -896,7 +863,47 @@
      "pfsnow"
     ]
    },
-   "closest_to_failing": "budget_ptend_oc: 1 stray columns (12 allowed), bias 1.3e-07 (6.8e-05 allowed)"
+   "closest_to_failing": "budget_ptend_oc: 1 stray columns (12 allowed), bias 1.3e-07 (6.8e-05 allowed)",
+   "follows": [
+    "params.activation_smoothing",
+    "params.alfased_1",
+    "params.alfased_3",
+    "params.betased_1",
+    "params.betased_3",
+    "params.cauloc",
+    "params.ccraut",
+    "params.ccraut_cdnc_expo",
+    "params.ccsaut",
+    "params.ccwmin",
+    "params.cdnc_min_fixed",
+    "params.ceffmax",
+    "params.ceffmin",
+    "params.clmin",
+    "params.cn0s",
+    "params.cons4",
+    "params.conv_effr2mvr",
+    "params.crhoi",
+    "params.crhosno",
+    "params.cthomi",
+    "params.cvtfall",
+    "params.eps",
+    "params.exm1_1",
+    "params.exp_1",
+    "params.fact_PK",
+    "params.fact_coll_eff",
+    "params.fact_tke",
+    "params.fall",
+    "params.grav",
+    "params.icemax",
+    "params.icemin",
+    "params.immersion_coefficient_dust",
+    "params.mi",
+    "params.pirho_rcp",
+    "params.pow_PK",
+    "params.ri_vol_mean_1",
+    "params.tmelt",
+    "params.xsec"
+   ]
   },
   "LottMillerSso": {
    "reference": {
@@ -927,13 +934,15 @@
    },
    "settings": {
     "_nktopg": 45,
-    "params.blocked_flow_drag_coeff": 1.0,
     "params.min_orog_std": 1.0,
     "params.min_peak_minus_mean_elevation": 1.0,
-    "params.mountain_lift_coeff": 0.0,
-    "params.wave_drag_coeff": 0.20000000298023224
+    "params.mountain_lift_coeff": 0.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.blocked_flow_drag_coeff",
+    "params.wave_drag_coeff"
+   ]
   },
   "M7JaxMicrophysics": {
    "reference": {
@@ -1251,7 +1260,8 @@
      "stray": 400,
      "bias": 0.0002
     }
-   }
+   },
+   "follows": []
   },
   "PrescribedOxidants": {
    "reference": {
@@ -1274,7 +1284,8 @@
     "params.o3_fallback_vmr": 3.999999975690116e-08,
     "params.oh_ref": 2500000.0
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": []
   },
   "RRTMGPRadiation": {
    "reference": {
@@ -1490,7 +1501,7 @@
     "rrtmgp.rrtmgp:RRTMGP._atmospheric_state": "b617a370c1e5",
     "rrtmgp.rrtmgp:RRTMGP._outputs": "23581755334c",
     "rrtmgp.rrtmgp:RRTMGP._vmr_fields": "2329daac396a",
-    "rrtmgp.rrtmgp:RRTMGP.compute_heating_rate_zc": "9aa671008427",
+    "rrtmgp.rrtmgp:RRTMGP.compute_heating_rate_zc": "1b50807f0f0c",
     "rrtmgp.rrtmgp:_air_molecules_per_area": "8f5612c6c56b",
     "rrtmgp.rrtmgp:_fill_halo": "58c0e0737cd1",
     "rrtmgp.rrtmgp:_from_level": "918ae8448dfd",
@@ -1544,13 +1555,13 @@
     "rrtmgp.rte.two_stream:_problem_prefixes": "a42e133289a2",
     "rrtmgp.rte.two_stream:_reindex_vmr_fields": "5e2a3b34abe4",
     "rrtmgp.rte.two_stream:_solve_problems": "1d931a85500e",
-    "rrtmgp.rte.two_stream:_spectral_sum_zc": "c2ff2de8e150",
+    "rrtmgp.rte.two_stream:_spectral_sum_zc": "84ce16e34942",
     "rrtmgp.rte.two_stream:_split_prefixed": "8ecaa7fa4797",
     "rrtmgp.rte.two_stream:_sw_sfc_albedo_by_band_zc": "2f004eed5c94",
     "rrtmgp.rte.two_stream:_tau_scale_zc": "d3ac5d83487a",
     "rrtmgp.rte.two_stream:compute_heating_rate": "38cfce5c16a4",
-    "rrtmgp.rte.two_stream:solve_lw_zc": "d0609132d7fb",
-    "rrtmgp.rte.two_stream:solve_sw_zc": "98bb36840e47",
+    "rrtmgp.rte.two_stream:solve_lw_zc": "d4f8cf9567bb",
+    "rrtmgp.rte.two_stream:solve_sw_zc": "72d6480780a3",
     "rrtmgp.rte.two_stream:split_clear_sky_fluxes": "cb3f2654f9da",
     "rrtmgp.smooth_ops:smooth_gate": "bf1b83112605",
     "rrtmgp.smooth_ops:smooth_minimum": "6b36acd5e7ef"
@@ -1572,9 +1583,6 @@
     "_use_scan": true,
     "params.cld_frac_min": 0.0010000000474974513,
     "params.cloud_decorrelation_km": 2.0,
-    "params.cloud_inhomogeneity_ice": 0.699999988079071,
-    "params.cloud_inhomogeneity_liquid": 0.800000011920929,
-    "params.cloud_inhomogeneity_liquid_convective": 0.4000000059604645,
     "params.cloud_inhomogeneity_liquid_shallow": 0.4000000059604645,
     "params.cloud_overlap": 1,
     "params.defaults_truncation": 21,
@@ -1592,11 +1600,7 @@
       2500
      ]
     ],
-    "params.mcica_freeze_step": 0.0,
-    "params.min_cos_zenith": 0.03500000014901161,
-    "params.radiation_interval": 7200.0,
-    "params.solar_constant": 1361.0,
-    "params.tau_threshold": 0.30000001192092896
+    "params.min_cos_zenith": 0.03500000014901161
    },
    "closest_to_failing": "radiation.sw_heating_rate: 216 stray columns (400 allowed), bias 1.6e-05 (5.0e-05 allowed)",
    "not_compared": {
@@ -1613,7 +1617,16 @@
      "stray": 400,
      "bias": 5e-05
     }
-   }
+   },
+   "follows": [
+    "params.cloud_inhomogeneity_ice",
+    "params.cloud_inhomogeneity_liquid",
+    "params.cloud_inhomogeneity_liquid_convective",
+    "params.mcica_freeze_step",
+    "params.radiation_interval",
+    "params.solar_constant",
+    "params.tau_threshold"
+   ]
   },
   "ResetEmissionFluxes": {
    "reference": {
@@ -1624,7 +1637,8 @@
    "settings": {
     "_keys": "sha256:7795e6f1d56f"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": []
   },
   "RunLoop": {
    "reference": {
@@ -1841,13 +1855,15 @@
     "_long_classes": "sha256:1c6f252bae9b",
     "_scheme": "long",
     "_spec": "sha256:17b08c031d93",
-    "params.accumulation_scale": 1.0,
-    "params.coarse_scale": 1.0,
-    "params.scale": 1.8504066467285156,
-    "params.wind_exponent": 3.4100000858306885,
-    "params.wind_exponent_long": 3.740000009536743
+    "params.wind_exponent": 3.4100000858306885
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.accumulation_scale",
+    "params.coarse_scale",
+    "params.scale",
+    "params.wind_exponent_long"
+   ]
   },
   "SemiLagrangianStep": {
    "reference": {
@@ -2072,10 +2088,12 @@
    },
    "settings": {
     "_spec": "sha256:17b08c031d93",
-    "_split_fluxes": false,
-    "params.velocity_scale": 1.0
+    "_split_fluxes": false
    },
-   "closest_to_failing": "sed_du: 0 stray columns (10 allowed), bias 1.1e-07 (2.0e-05 allowed)"
+   "closest_to_failing": "sed_du: 0 stray columns (10 allowed), bias 1.1e-07 (2.0e-05 allowed)",
+   "follows": [
+    "params.velocity_scale"
+   ]
   },
   "SulfurGasChemistry": {
    "reference": {
@@ -2113,11 +2131,12 @@
     "jcm.physics_interface:PhysicsTendency.__init__": "798113d8c0c9",
     "jcm.physics_interface:working_tracers": "641fb23acbfb"
    },
-   "settings": {
-    "params.so2_oh_scale": 1.0,
-    "params.soag_production": 0.0
-   },
-   "closest_to_failing": "_jam_state.r_dry: 6 stray columns (12 allowed), bias 4.0e-09 (2.0e-05 allowed)"
+   "settings": {},
+   "closest_to_failing": "_jam_state.r_dry: 6 stray columns (12 allowed), bias 4.0e-09 (2.0e-05 allowed)",
+   "follows": [
+    "params.so2_oh_scale",
+    "params.soag_production"
+   ]
   },
   "TiedtkeConvection": {
    "reference": {
@@ -2257,40 +2276,42 @@
     "params.cloud_base_interpolation": false,
     "params.cmfcmax": 1.0,
     "params.cmfcmin": 1.000000013351432e-10,
-    "params.cmfdeps": 0.30000001192092896,
     "params.conservative_downdraft_uptake": true,
-    "params.cprcon": 0.0008999999845400453,
-    "params.cu_cbfac": 1.0,
-    "params.cu_centrmax": 0.0003000000142492354,
     "params.cu_cmaxbuoy": 1.0,
-    "params.cu_cmfctop": 0.20000000298023224,
     "params.cu_cminbuoy": 0.20000000298023224,
-    "params.cu_dnoprc_land": 30000.0,
-    "params.cu_dnoprc_ocean": 15000.0,
     "params.cu_lmfmid": true,
     "params.cu_mfub1_min": 0.0010000000474974513,
     "params.cu_midlev_ptop": 30000.0,
-    "params.cu_midlev_rh": 0.8999999761581421,
-    "params.cu_midlev_zmin": 1500.0,
     "params.cu_thvsig": 1.0,
-    "params.cu_updraft_velocity": 2.0,
     "params.deep_convergence_width": 0.0,
-    "params.entrdd": 0.00019999999494757503,
-    "params.entrmid": 9.999999747378752e-05,
-    "params.entrpen": 0.00019999999494757503,
-    "params.entrscv": 0.003000000026077032,
     "params.lfs_interpolation": true,
     "params.lmfdudv": true,
     "params.organized_detrainment_cap_derivative": true,
     "params.organized_detrainment_hold_gap": 9.999999747378752e-06,
     "params.precip_onset_width": 2000.0,
     "params.sub_cloud_supply_width": 0.0,
-    "params.tau": 7200.0,
     "requires_dycore_fields": [
      "omega"
     ]
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 4.1e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 4.1e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.cmfdeps",
+    "params.cprcon",
+    "params.cu_cbfac",
+    "params.cu_centrmax",
+    "params.cu_cmfctop",
+    "params.cu_dnoprc_land",
+    "params.cu_dnoprc_ocean",
+    "params.cu_midlev_rh",
+    "params.cu_midlev_zmin",
+    "params.cu_updraft_velocity",
+    "params.entrdd",
+    "params.entrmid",
+    "params.entrpen",
+    "params.entrscv",
+    "params.tau"
+   ]
   },
   "TracerVerticalDiffusion": {
    "reference": {
@@ -2302,10 +2323,12 @@
     "jcm.utils:scan_unroll": "be2ddcbfc55b"
    },
    "settings": {
-    "_tracer_names": "sha256:ce0ce7bd291f",
-    "params.diffusion_scale": 1.0
+    "_tracer_names": "sha256:ce0ce7bd291f"
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": [
+    "params.diffusion_scale"
+   ]
   },
   "TteTkeVerticalDiffusion": {
    "reference": {
@@ -2497,13 +2520,7 @@
    },
    "settings": {
     "couple_surface": true,
-    "ice_params.freezing_temperature": 271.3800048828125,
-    "ice_params.heat_capacity_layer": 0.05000000074505806,
-    "ice_params.ice_conductivity": 2.165600061416626,
-    "ice_params.ice_density": 917.0,
-    "ice_params.ice_specific_heat": 2106.0,
     "ice_params.melt_width": 0.5,
-    "ice_params.thickness_north": 2.0,
     "ice_params.thickness_south": 1.0,
     "land_model": "slim",
     "land_params.canopy_a": 5000.0,
@@ -2529,26 +2546,12 @@
     "land_params.soil_thermal_diffusivity": 7.400000185953104e-07,
     "land_params.stress_width": 0.019999999552965164,
     "land_params.top_layer_thickness": 0.06499999761581421,
-    "params.cchar": 0.017999999225139618,
-    "params.closure_h1": 2.2200000286102295,
-    "params.closure_h2": 0.2199999988079071,
-    "params.closure_m1": 1.2400000095367432,
-    "params.closure_m2": 2.369999885559082,
-    "params.closure_m4": 3.690000057220459,
     "params.closure_state_derivative_scale": 0.0,
-    "params.free_convection_coefficient": 0.0010000000474974513,
-    "params.free_convection_exponent": 1.25,
     "params.iice": 1,
     "params.ilnd": 2,
     "params.iwtr": 0,
-    "params.louis_cb": 5.0,
-    "params.louis_cc": 5.0,
     "params.lrce": false,
-    "params.mixing_length_asymptote": 150.0,
-    "params.pbl_dynamic_height_factor": 0.30000001192092896,
-    "params.surface_layer_fsl": 0.4000000059604645,
     "params.surface_layer_scheme": 1,
-    "params.surface_tke_convective_factor": 0.20000000298023224,
     "params.totte_min": 1.000000013351432e-10,
     "params.tpfac1": 1.5,
     "params.tpfac2": 0.6666666865348816,
@@ -2556,18 +2559,9 @@
     "params.z0m_min": 9.999999747378752e-06,
     "slim_params.albedo": "slim",
     "slim_params.beta_width": 0.019999999552965164,
-    "slim_params.bucket_beta_fraction": 0.75,
-    "slim_params.bucket_depth_scale": 1.1750108003616333,
-    "slim_params.evap_res_scale": 1.0129400491714478,
-    "slim_params.heat_roughness_fraction": 0.10000000149011612,
-    "slim_params.max_freezable_water": 300.0,
     "slim_params.melt_width": 0.5,
-    "slim_params.momentum_roughness_fraction": 0.10000000149011612,
-    "slim_params.resistance_cap": 100000.0,
     "slim_params.snow_cap": 5000.0,
-    "slim_params.snow_width": 1.0,
-    "slim_params.soil_depth_growth": 0.5,
-    "slim_params.soil_depth_scale": 0.02500000037252903
+    "slim_params.snow_width": 1.0
    },
    "closest_to_failing": "tendency.temperature: 0 stray columns (28 allowed), bias 1.6e-04 (5.0e-04 allowed)",
    "accepted": {
@@ -2576,7 +2570,38 @@
      "stray": 0,
      "bias": 0.0005
     }
-   }
+   },
+   "follows": [
+    "ice_params.freezing_temperature",
+    "ice_params.heat_capacity_layer",
+    "ice_params.ice_conductivity",
+    "ice_params.ice_density",
+    "ice_params.ice_specific_heat",
+    "ice_params.thickness_north",
+    "params.cchar",
+    "params.closure_h1",
+    "params.closure_h2",
+    "params.closure_m1",
+    "params.closure_m2",
+    "params.closure_m4",
+    "params.free_convection_coefficient",
+    "params.free_convection_exponent",
+    "params.louis_cb",
+    "params.louis_cc",
+    "params.mixing_length_asymptote",
+    "params.pbl_dynamic_height_factor",
+    "params.surface_layer_fsl",
+    "params.surface_tke_convective_factor",
+    "slim_params.bucket_beta_fraction",
+    "slim_params.bucket_depth_scale",
+    "slim_params.evap_res_scale",
+    "slim_params.heat_roughness_fraction",
+    "slim_params.max_freezable_water",
+    "slim_params.momentum_roughness_fraction",
+    "slim_params.resistance_cap",
+    "slim_params.soil_depth_growth",
+    "slim_params.soil_depth_scale"
+   ]
   },
   "VolcanicEmissions": {
    "reference": {
@@ -2606,7 +2631,8 @@
     "params.eruption_scale": 1.0,
     "params.so4_primary_fraction": 0.02500000037252903
    },
-   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)"
+   "closest_to_failing": "budget_ptend_so4: 0 stray columns (16 allowed), bias 3.2e-05 (1.3e-04 allowed)",
+   "follows": []
   },
   "WetScavenging": {
    "reference": {
@@ -2753,14 +2779,10 @@
     "_spec": "sha256:17b08c031d93",
     "_stratiform_nucleation": "ham",
     "params.conv_scav_ratio": 0.9900000095367432,
-    "params.conv_updraft_velocity": 2.0,
     "params.csr_strat_ice": [],
     "params.csr_strat_mix": [],
     "params.csr_strat_wat": [],
-    "params.impact_scale": 1.5868195295333862,
-    "params.incloud_scale": 1.5868195295333862,
     "params.mu_water_air": 60.0,
-    "params.sol_factb": 0.10000000149011612,
     "requires": [
      "_jam_state",
      "activated_fraction",
@@ -2776,7 +2798,13 @@
     ],
     "scheme": "ham"
    },
-   "closest_to_failing": "tendency.tracers.m_ss_cs: 0 stray columns (28 allowed), bias 5.3e-08 (2.1e-05 allowed)"
+   "closest_to_failing": "tendency.tracers.m_ss_cs: 0 stray columns (28 allowed), bias 5.3e-08 (2.1e-05 allowed)",
+   "follows": [
+    "params.conv_updraft_velocity",
+    "params.impact_scale",
+    "params.incloud_scale",
+    "params.sol_factb"
+   ]
   },
   "jcm.physics.chemistry.simple_chemistry:SimpleChemistry": {
    "reference": {

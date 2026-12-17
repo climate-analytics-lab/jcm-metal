@@ -28,6 +28,8 @@ jobs:
           - check: parity
             run: jcm-metal parity --cache .cache/world
     env:
+      # Compiling jcm's run loop takes most of the runner's 16 GB otherwise.
+      MALLOC_ARENA_MAX: "2"
       JAX_PLATFORMS: cpu
       JCM_METAL_EMULATE: "1"
       JCM_METAL_EMULATOR_CACHE: ${{ github.workspace }}/.cache/emulator

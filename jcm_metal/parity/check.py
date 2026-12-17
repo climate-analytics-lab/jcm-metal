@@ -196,6 +196,8 @@ class Reference:
                 return _window_result(
                     model, Model._run_from_state(model, *request.run_args()))
 
+            # Compiling jcm's whole loop takes some 10 GB on its own.
+            release_memory(most=0)
             self._window = self._noise(
                 run_jcm, self.request.initial_state,
                 margin=WINDOW_MARGIN, spare=WINDOW_SPARE,
@@ -207,8 +209,8 @@ class Reference:
                 **self.declared(self.with_needs(names)))
 
 
-def release_memory() -> None:
-    """Return freed memory to the system, and drop compiled code if that is a lot.
+def release_memory(most: float = MOST_RESIDENT_BYTES) -> None:
+    """Return freed memory to the system, and drop compiled code above ``most`` bytes.
 
     A step's temporary arrays leave several gigabytes with the allocator, and a CI
     machine has 16. Each compiled function takes several memory maps, of which Linux
@@ -224,7 +226,7 @@ def release_memory() -> None:
         used = sum(1 for _ in maps)
     resident = int(Path("/proc/self/statm").read_text().split()[1])
     if (used > limit // 4
-            or resident * os.sysconf("SC_PAGE_SIZE") > MOST_RESIDENT_BYTES):
+            or resident * os.sysconf("SC_PAGE_SIZE") > most):
         jax.clear_caches()
         gc.collect()
         allocator.malloc_trim(0)

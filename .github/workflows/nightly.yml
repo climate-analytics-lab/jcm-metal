@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
+      MALLOC_ARENA_MAX: "2"  # see ci.yml
       JAX_PLATFORMS: cpu
       JCM_METAL_EMULATE: "1"
       GH_TOKEN: ${{ github.token }}
