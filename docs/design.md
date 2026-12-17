@@ -52,13 +52,13 @@ A mirror is used for a term only if
 | a run can ask for something new | the backend declines a request with a field it does not know |
 | a term that runs as JAX starts to read a field the GPU kept back, or a new term does | those terms have fingerprints as well: the kernels hand everything back |
 | a kernel was wrong from the start | the parity check, on every push |
-| the same kernel, but only when another has stepped aside | the parity check without each kernel in turn |
+| the same kernel, but only when another has stepped aside | the parity check without each kernel in turn, nightly and before a lock is written |
 
 **Fingerprints.** Nobody lists what a kernel copies. The parity check traces jcm's model step and
 records which functions of jcm, jax-rrtmgp, m7-jax and dinosaur run inside each term, and hashes
 each one's syntax tree without comments, docstrings, annotations and formatting. Names count by what
 they stand for: constants by value, and imports, partials and tables of functions by the statement
-that makes them. The hashes are in `jcm_metal/reference.lock.json`.
+that makes them; what a run puts in a module's caches is left out. The hashes are in `jcm_metal/reference.lock.json`.
 
 **The lock is evidence.** Only `jcm-metal parity --write-lock` writes it, and only for mirrors that
 agreed with jcm in that run, alone and all together.

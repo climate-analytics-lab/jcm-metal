@@ -212,6 +212,17 @@ def test_what_a_run_puts_in_a_cache_is_no_part_of_the_reference(package):
     assert fingerprint.current(before) == before
 
 
+def test_a_setting_that_functions_can_rebind_is_watched(package):
+    module = package(("def not_called(x):\n", "def set_coefficient(value):\n"
+                      "    global COEFFICIENT\n    COEFFICIENT = value\n\n"
+                      "def not_called(x):\n"))
+    before = _record(module)
+    module.set_coefficient(3.0)
+    now = fingerprint.current(before)
+    assert {k for k in before if now[k] != before[k]} == {
+        "reference_package:COEFFICIENT"}
+
+
 class _Setup:
     """A registry with mirrors of both terms, and a physics holding them."""
 

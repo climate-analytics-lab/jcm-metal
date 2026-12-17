@@ -155,7 +155,7 @@ class Reference:
     def check(self, names: Iterable[str], as_run: bool = False) -> list[Field]:
         """Compare one physics step with jcm's, worst field first."""
         return self.noise.compare(self.run(self.selection(names, as_run)),
-                                  **self._declared(self.with_needs(names)))
+                                  **self.declared(self.with_needs(names)))
 
     def check_alone(self, name: str) -> list[Field]:
         """Compare one physics step with and without the mirror ``name``.
@@ -167,10 +167,10 @@ class Reference:
         if needed and needed not in self._without:
             self._without[needed] = named(self.run(self.selection(needed)))
         return self.noise.compare(
-            self.run(self.selection([name])), **self._declared([name]),
+            self.run(self.selection([name])), **self.declared([name]),
             reference=self._without.get(needed))
 
-    def _declared(self, names: Iterable[str]) -> dict[str, Any]:
+    def declared(self, names: Iterable[str]) -> dict[str, Any]:
         """Return what the mirrors ``names`` say about fields they change."""
         used = [self.present[name] for name in names]
         return {
@@ -204,7 +204,7 @@ class Reference:
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(
                 _window_result(model, run.run(model, self.request)),
-                **self._declared(self.with_needs(names)))
+                **self.declared(self.with_needs(names)))
 
 
 def release_memory() -> None:

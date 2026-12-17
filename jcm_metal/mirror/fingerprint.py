@@ -151,15 +151,19 @@ def _bindings(path: str) -> dict[str, tuple[ast.AST, ...]]:
 def _filled_in_running(path: str) -> frozenset[str]:
     """Return a file's module-level names that hold what its functions put there.
 
-    Those are the names a function declares ``global`` and the containers that
-    start empty: caches, whose content is no part of the code.
+    Those are the containers that start empty, and the names that start as ``None``
+    and that a function declares ``global``: caches, whose content is no part of the
+    code. A name that starts with a value and is declared ``global`` is a setting,
+    such as jcm's physical constants, and is hashed like any other data.
     """
     tree = ast.parse(Path(path).read_text())
-    names = {name for node in ast.walk(tree) if isinstance(node, ast.Global)
-             for name in node.names}
+    rebound = {name for node in ast.walk(tree) if isinstance(node, ast.Global)
+               for name in node.names}
 
-    def starts_empty(node):
+    def starts_empty(name, node):
         value = getattr(node, "value", None)
+        if isinstance(value, ast.Constant) and value.value is None:
+            return name in rebound
         if isinstance(value, ast.Call):
             return (isinstance(value.func, ast.Name)
                     and value.func.id in ("dict", "list", "set")
@@ -167,8 +171,8 @@ def _filled_in_running(path: str) -> frozenset[str]:
         return (isinstance(value, (ast.Dict, ast.List))
                 and not (getattr(value, "keys", None) or getattr(value, "elts", None)))
 
-    return frozenset(names | {name for name, nodes in _bindings(path).items()
-                              if all(starts_empty(node) for node in nodes)})
+    return frozenset(name for name, nodes in _bindings(path).items()
+                     if all(starts_empty(name, node) for node in nodes))
 
 
 def _is_filled_in_running(module: types.ModuleType | None, name: str) -> bool:

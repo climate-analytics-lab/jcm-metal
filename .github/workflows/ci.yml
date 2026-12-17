@@ -23,8 +23,10 @@ jobs:
               jcm-metal status --run +configuration=t63-echam-jam
               pytest -q -m "not slow"
               pytest -q -m slow
+          # The all-but-one combinations are left to the nightly run and to
+          # whoever writes the lock: they take three times as long.
           - check: parity
-            run: jcm-metal parity --leave-one-out --cache .cache/world
+            run: jcm-metal parity --cache .cache/world
     env:
       JAX_PLATFORMS: cpu
       JCM_METAL_EMULATE: "1"

@@ -9,9 +9,13 @@ leaves everything else to jcm. It is a **prototype**, and also a worked example 
 how a package can optimise jcm for one machine without forking it.
 
 ```bash
+pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@feat/run-backends"
 pip install git+https://github.com/climate-analytics-lab/jcm-metal
 python -m jcm.main +configuration=t63-echam-jam
 ```
+
+The first line is needed until jcm has the hook this package plugs into
+([jax-gcm#1291](https://github.com/climate-analytics-lab/jax-gcm/pull/1291)).
 
 Installing is all there is to do: jcm finds the package through an entry point and
 uses it when it supports the model and the machine. `run.backend=jax` turns it off,
@@ -57,8 +61,7 @@ Derivatives, sharded runs and other compositions use jcm's own loop.
   `t63-echam-jam` at 106 simulated days per hour on a 10-core Apple M4, against 2.3 for
   jcm's own loop on the same GPU and 1.6 on its CPU. Nor has the emulator been compared
   with a real Apple GPU ([jax-gcm#1288](https://github.com/climate-analytics-lab/jax-gcm/issues/1288)).
-- It needs the `jcm.run_backends` hook, which is in a pull request to jax-gcm.
-  `jcm-ref.txt` names the jcm commit this version was compared with.
+- `jcm-ref.txt` names the jcm commit this version was compared with.
 
 On a Mac, first run `jcm-metal parity`, which then uses the real kernels, and after that
 jcm's `tools/benchmark.py --preset t63-echam-jam --f32 --gpu 0 --days 6`.

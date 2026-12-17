@@ -62,6 +62,7 @@ def parity(args: argparse.Namespace) -> int:
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 5)
     print("building the test world ...", flush=True)
     built = world.build(cache_dir=args.cache)
+    check.release_memory()
     print("running jcm's own physics step, and again with disturbed inputs ...",
           flush=True)
     reference = check.Reference(built)
@@ -185,6 +186,7 @@ def parameters(args: argparse.Namespace) -> int:
         names = [name for name in current
                  if args.only or "follows" not in entries[name]]
     for name in names:
+        check.release_memory()
         verdicts = {}
         for parameter, verdict in parameters.audit(reference, name):
             print(f"{name}.{parameter}: {verdict}", flush=True)

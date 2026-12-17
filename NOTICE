@@ -1,0 +1,20 @@
+jcm-metal
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The kernels are translations of JAX code:
+
+- of jcm (https://github.com/climate-analytics-lab/jax-gcm), Apache License 2.0;
+- in jcm_metal/radiation/, also of jax-rrtmgp
+  (https://github.com/climate-analytics-lab/jax-rrtmgp), Apache License 2.0,
+  Copyright 2024 The swirl_jatmos Authors;
+- in jcm_metal/kernels/m7.py and m7_metal.py, of M7-JAX 0.2.0, Apache License
+  2.0, Copyright 2026 Reflective. M7-JAX is itself translated from the HAMMOZ
+  M7 aerosol microphysics Fortran modules:
+
+      Copyright (c) 2021 hammoz
+      Copyright (c) 2026, HAMMOZ Consortium
+
+  Those portions remain subject to the BSD 3-Clause License, reproduced in
+  LICENSES/BSD-3-Clause-HAMMOZ.txt. The names of HAMMOZ and its contributors
+  are not used to endorse or promote this product.
