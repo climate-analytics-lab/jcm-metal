@@ -40,7 +40,6 @@ class Lock:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._entries: dict[str, Any] | None = None
-        self._changed: dict[str, tuple[str, ...]] = {}
 
     @property
     def entries(self) -> dict[str, Any]:
@@ -54,21 +53,19 @@ class Lock:
         """Return the jcm names that differ from ``name``'s entry.
 
         Empty means the reference is what the mirror was compared with;
-        ``None`` means the mirror has never been compared.
+        ``None`` means the mirror has never been compared. Not cached, because
+        constants are compared by their live value and a user may override one.
         """
         entry = self.entries.get(name)
         if entry is None:
             return None
-        if name not in self._changed:
-            reference = entry["reference"]
-            now = fingerprint.current(reference)
-            self._changed[name] = tuple(
-                key for key, value in reference.items() if now[key] != value)
-        return self._changed[name]
+        reference = entry["reference"]
+        now = fingerprint.current(reference)
+        return tuple(key for key, value in reference.items() if now[key] != value)
 
     def write(self, updates: dict[str, Any], **header: Any) -> None:
         """Merge ``updates`` into the file. ``header`` says what wrote them."""
         mirrors = dict(sorted({**self.entries, **updates}.items()))
         self.path.write_text(
             json.dumps({**header, "mirrors": mirrors}, indent=1) + "\n")
-        self._entries, self._changed = mirrors, {}
+        self._entries = mirrors

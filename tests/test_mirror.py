@@ -2,10 +2,8 @@
 
 import importlib
 import sys
-import textwrap
 from types import SimpleNamespace
 
-import jax
 import jax.numpy as jnp
 import pytest
 from flax import nnx
@@ -20,9 +18,17 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from functools import lru_cache
+import reference_package.constants as constants
+
 COEFFICIENT = 2.0
 TABLE = (1.0, 2.0)
 UNUSED = 3.0
+square = lambda x: x * x
+
+@lru_cache
+def cached(n):
+    return n + 1
 
 def helper(x):
     """Scale."""
@@ -32,15 +38,20 @@ def helper(x):
 def not_called(x):
     return x - 1
 
-class Term(nnx.Module):
+class Base(nnx.Module):
+    LIMIT = 4.0
+
+class Term(Base):
     name = "term"
 
     def __init__(self, rate=0.5):
         self.rate = nnx.Param(jnp.asarray(rate))
 
     def __call__(self, x):
+        from reference_package.constants import LOCAL
         def inner(y):
             return helper(y) + TABLE[0]
+        x = square(x) + constants.OFFSET + LOCAL + self.LIMIT + cached(1)
         return jax.lax.cond(True, inner, inner, x) * self.rate.get_value()
 
 class Other(nnx.Module):
@@ -50,6 +61,12 @@ class Other(nnx.Module):
         return not_called(x)
 '''
 
+CONSTANTS = """
+OFFSET = 1.0
+LOCAL = 2.0
+NOT_READ = 3.0
+"""
+
 
 @pytest.fixture
 def package(tmp_path, monkeypatch):
@@ -58,25 +75,32 @@ def package(tmp_path, monkeypatch):
     directory = tmp_path / "reference_package"
     directory.mkdir()
 
+    def forget():
+        for name in [n for n in sys.modules if n.startswith("reference_package")]:
+            del sys.modules[name]
+
     def write(*replacements):
-        source = SOURCE
+        sources = {"__init__.py": SOURCE, "constants.py": CONSTANTS}
         for old, new in replacements:
-            assert old in source
-            source = source.replace(old, new)
-        (directory / "__init__.py").write_text(textwrap.dedent(source))
-        sys.modules.pop("reference_package", None)
+            assert any(old in text for text in sources.values())
+            sources = {name: text.replace(old, new)
+                       for name, text in sources.items()}
+        for name, text in sources.items():
+            (directory / name).write_text(text)
+        forget()
         importlib.invalidate_caches()
         fingerprint._definitions.cache_clear()
         sys.dont_write_bytecode = True
         return importlib.import_module("reference_package")
 
     yield write
-    sys.modules.pop("reference_package", None)
+    forget()
     fingerprint._definitions.cache_clear()
 
 
 def _record(module):
-    jax.clear_caches()
+    module.cached(1)
+    fingerprint.clear_caches(["reference_package"])
     with fingerprint.watch(["reference_package"]) as names:
         module.Term()(jnp.ones(2))
     return fingerprint.record(names)
@@ -86,7 +110,9 @@ def test_watch_finds_what_runs_and_the_data_it_names(package):
     assert set(_record(package())) == {
         "reference_package:Term.__init__", "reference_package:Term.__call__",
         "reference_package:helper", "reference_package:COEFFICIENT",
-        "reference_package:TABLE"}
+        "reference_package:TABLE", "reference_package:square",
+        "reference_package:cached", "reference_package:Term.LIMIT",
+        "reference_package.constants:OFFSET", "reference_package.constants:LOCAL"}
 
 
 @pytest.mark.parametrize("edit", [
@@ -95,6 +121,7 @@ def test_watch_finds_what_runs_and_the_data_it_names(package):
     ("def helper(x):", "def helper(x: float) -> float:"),
     ("return x - 1", "return x - 2"),
     ("UNUSED = 3.0", "UNUSED = 4.0"),
+    ("NOT_READ = 3.0", "NOT_READ = 4.0"),
     ("COEFFICIENT * x", "(COEFFICIENT\n            * x)"),
 ])
 def test_edits_that_do_not_change_the_reference(package, edit):
@@ -109,13 +136,22 @@ def test_edits_that_do_not_change_the_reference(package, edit):
     (("TABLE = (1.0,", "TABLE = (1.5,"), "TABLE"),
     (("helper(y) + TABLE[0]", "helper(y) - TABLE[0]"), "Term.__call__"),
     (("def helper(x)", "def renamed(x)"), "helper"),
+    (("LIMIT = 4.0", "LIMIT = 5.0"), "Term.LIMIT"),
+    (('name = "term"', 'name = "term"; LIMIT = 5.0'), "Term.LIMIT"),
+    (("x * x", "x * x * x"), "square"),
+    (("return n + 1", "return n + 2"), "cached"),
+    (("OFFSET = 1.0", "OFFSET = 1.5"), "constants.OFFSET"),
+    (("LOCAL = 2.0", "LOCAL = 2.5"), "constants.LOCAL"),
 ])
 def test_edits_that_change_the_reference(package, edit, name):
     before = _record(package())
     package(edit)
     now = fingerprint.current(before)
-    assert {k for k in before if now[k] != before[k]} == {
-        f"reference_package:{name}"}
+    if name.startswith("constants."):
+        name = name.replace("constants.", "reference_package.constants:")
+    else:
+        name = f"reference_package:{name}"
+    assert {k for k in before if now[k] != before[k]} == {name}
 
 
 class _Setup:

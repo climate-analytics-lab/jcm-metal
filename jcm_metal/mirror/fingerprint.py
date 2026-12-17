@@ -8,23 +8,30 @@ the mirror may be out of date.
 
 The hash covers what a function computes, not how it is written down: comments,
 docstrings, formatting, annotations and position in the file do not change it.
-It also covers the values of the module-level data a function names (tables,
-coefficients), since a changed coefficient is as much a changed formula as a
-changed operator.
+It also covers the values of the constants a function reads from modules and
+classes (``RATE``, ``constants.RATE``, ``self.RATE``), since a changed
+coefficient is as much a changed formula as a changed operator. What the function
+gets from its arguments, or from attributes set when the model was built, is not
+part of it: the mirror is given the same values.
 """
 
 from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
+import enum
 import functools
+import gc
 import hashlib
 import importlib
+import inspect
 import sys
 import types
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+import jax
 import numpy as np
 
 #: Hash recorded for a function that no longer exists.
@@ -70,7 +77,10 @@ def _digest(value: Any) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _definitions(path: str) -> dict[str, ast.AST]:
-    """Return a file's functions and methods by qualified name."""
+    """Return a file's functions and methods by qualified name.
+
+    A lambda given a name by a module-level assignment counts as a function.
+    """
     found: dict[str, ast.AST] = {}
 
     def visit(body, prefix):
@@ -82,6 +92,11 @@ def _definitions(path: str) -> dict[str, ast.AST]:
             elif isinstance(node, (ast.If, ast.Try)):
                 visit(node.body, prefix)
                 visit(node.orelse, prefix)
+            elif isinstance(node, ast.Assign) and any(
+                    isinstance(n, ast.Lambda) for n in ast.walk(node.value)):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        found[prefix + target.id] = node
 
     visit(ast.parse(Path(path).read_text()).body, "")
     return found
@@ -89,6 +104,8 @@ def _definitions(path: str) -> dict[str, ast.AST]:
 
 def _data_digest(value: Any) -> str | None:
     """Hash module-level data; ``None`` for anything that is not data."""
+    if isinstance(value, enum.Enum):
+        return _digest(str(value))
     if isinstance(value, (bool, int, float, str, bytes, type(None))):
         return _digest(value)
     if isinstance(value, (frozenset, set)):
@@ -100,28 +117,103 @@ def _data_digest(value: Any) -> str | None:
     if isinstance(value, dict):
         parts = [(_data_digest(k), _data_digest(v)) for k, v in value.items()]
         return None if any(None in p for p in parts) else _digest(sorted(parts))
-    if isinstance(value, np.ndarray) or type(value).__name__ == "ArrayImpl":
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _data_digest({f.name: getattr(value, f.name)
+                             for f in dataclasses.fields(value)})
+    if isinstance(value, (np.ndarray, np.generic)) or type(value).__name__ == "ArrayImpl":
         array = np.asarray(value)
         return _digest((array.shape, str(array.dtype), array.tobytes()))
     return None
 
 
-def _named_data(node: ast.AST, module: types.ModuleType) -> dict[str, str]:
-    """Hash the module-level data ``node`` names, keyed ``module:NAME``."""
-    found = {}
+def _named_data(node: ast.AST, module: types.ModuleType,
+                owner: type | None) -> dict[str, str]:
+    """Hash the constants ``node`` reads, keyed ``module:NAME``.
+
+    ``owner`` is the class ``node`` is a method of. Data of packages outside
+    the function's own is left out: a constant of numpy is not a reference.
+    """
+    package = module.__name__.split(".")[0]
+    namespace = dict(vars(module))
     for child in ast.walk(node):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
-            if not hasattr(module, child.id):
-                continue
-            digest = _data_digest(getattr(module, child.id))
-            if digest is not None:
-                found[f"{module.__name__}:{child.id}"] = digest
+        if isinstance(child, (ast.Import, ast.ImportFrom)):
+            namespace.update(_imported(child, package))
+
+    found: dict[str, str] = {}
+
+    def add(key: str, value: Any) -> None:
+        digest = _data_digest(value)
+        if digest is not None and not key.endswith("__"):
+            found[key] = digest
+
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id in namespace:
+            value = namespace[child.id]
+            if isinstance(value, _Imported):
+                add(value.origin, value.value)
+            else:
+                add(f"{module.__name__}:{child.id}", value)
+        if not (isinstance(child, ast.Attribute)
+                and isinstance(child.value, ast.Name)):
+            continue
+        holder = namespace.get(child.value.id)
+        if isinstance(holder, _Imported):
+            holder = holder.value
+        if child.value.id in ("self", "cls"):
+            holder = owner
+        if isinstance(holder, types.ModuleType):
+            if holder.__name__.split(".")[0] == package:
+                add(f"{holder.__name__}:{child.attr}",
+                    getattr(holder, child.attr, None))
+        elif (isinstance(holder, type)
+              and holder.__module__.split(".")[0] == package):
+            # Keyed by the class it is read from, not the one that defines it,
+            # so that a subclass that starts to override it shows.
+            key = f"{holder.__module__}:{holder.__qualname__}.{child.attr}"
+            with contextlib.suppress(AttributeError):
+                add(key, inspect.getattr_static(holder, child.attr))
     return found
+
+
+@dataclasses.dataclass(frozen=True)
+class _Imported:
+    """A name imported inside a function, and where it lives."""
+
+    value: Any
+    origin: str
+
+
+def _imported(node: ast.Import | ast.ImportFrom, package: str) -> dict[str, Any]:
+    """Return what an absolute import of ``package``'s own modules binds."""
+    bound: dict[str, Any] = {}
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.asname and alias.name.split(".")[0] == package:
+                bound[alias.asname] = importlib.import_module(alias.name)
+        return bound
+    if node.level or (node.module or "").split(".")[0] != package:
+        return bound
+    source = importlib.import_module(node.module)
+    for alias in node.names:
+        value = getattr(source, alias.name, None)
+        bound[alias.asname or alias.name] = (
+            value if isinstance(value, (types.ModuleType, type))
+            else _Imported(value, f"{node.module}:{alias.name}"))
+    return bound
 
 
 def _split(name: str) -> tuple[types.ModuleType, str]:
     module, _, qualname = name.partition(":")
     return importlib.import_module(module), qualname
+
+
+def _lookup(module: types.ModuleType, qualname: str) -> Any:
+    """Return ``module``'s attribute, or a constant of a class as it is defined."""
+    owner, _, name = qualname.rpartition(".")
+    if not owner:
+        return getattr(module, name)
+    return inspect.getattr_static(
+        functools.reduce(getattr, owner.split("."), module), name)
 
 
 def current(names: Iterable[str]) -> dict[str, str]:
@@ -140,9 +232,10 @@ def current(names: Iterable[str]) -> dict[str, str]:
         node = _definitions(module.__file__).get(qualname)
         if node is not None:
             result[name] = _digest(_canonical(node))
-        elif hasattr(module, qualname):
-            result[name] = _data_digest(getattr(module, qualname)) or MISSING
-        else:
+            continue
+        try:
+            result[name] = _data_digest(_lookup(module, qualname)) or MISSING
+        except AttributeError:
             result[name] = MISSING
     return result
 
@@ -152,12 +245,25 @@ def _enclosing(qualname: str) -> str:
     return qualname.split(".<locals>")[0]
 
 
+def clear_caches(packages: Iterable[str]) -> None:
+    """Forget cached results, so that everything runs, and is seen, again.
+
+    JAX runs a function's Python only the first time it traces it, and a
+    ``functools.lru_cache`` function runs once for each set of arguments.
+    """
+    jax.clear_caches()
+    roots = set(packages)
+    for item in gc.get_objects():
+        if (type(item) is functools._lru_cache_wrapper
+                and (item.__module__ or "").split(".")[0] in roots):
+            item.cache_clear()
+
+
 @contextlib.contextmanager
 def watch(packages: Iterable[str] = ("jcm",)) -> Iterator[set[str]]:
     """Collect ``module:qualname`` of the ``packages``' functions that run.
 
-    JAX only runs a function's Python when it traces it, so the caller clears
-    JAX's caches first (``jax.clear_caches()``) and traces inside.
+    Call :func:`clear_caches` first, and trace inside.
     """
     roots = {str(Path(importlib.import_module(p).__file__).parent) + "/": p
              for p in packages}
@@ -181,17 +287,29 @@ def watch(packages: Iterable[str] = ("jcm",)) -> Iterator[set[str]]:
             parts = [p for p in relative.parts if p != "__init__"]
             module = ".".join([roots[root], *parts])
             qualname = _enclosing(code.co_qualname)
-            if qualname in _definitions(code.co_filename):
+            definitions = _definitions(code.co_filename)
+            if qualname == "<lambda>":
+                qualname = next(
+                    (name for name, node in definitions.items()
+                     if isinstance(node, ast.Assign)
+                     and node.lineno <= code.co_firstlineno <= node.end_lineno),
+                    qualname)
+            if qualname in definitions:
                 names.add(f"{module}:{qualname}")
 
 
 def record(names: Iterable[str]) -> dict[str, str]:
-    """Hash ``names`` and the module-level data they refer to."""
+    """Hash ``names`` and the constants they read."""
     names = sorted(names)
     result = current(names)
     for name in names:
         module, qualname = _split(name)
         node = _definitions(module.__file__).get(qualname)
-        if node is not None:
-            result.update(_named_data(node, module))
+        if node is None:
+            continue
+        owner = functools.reduce(
+            lambda holder, part: getattr(holder, part, None),
+            qualname.split(".")[:-1], module)
+        result.update(_named_data(
+            node, module, owner if isinstance(owner, type) else None))
     return dict(sorted(result.items()))

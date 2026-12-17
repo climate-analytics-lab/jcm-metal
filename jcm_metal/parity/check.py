@@ -160,14 +160,14 @@ def references(world: Any) -> dict[str, dict[str, str]]:
         record_calls(kind)
     try:
         for averages in (True, False):
-            # JAX does not run the Python of a function it has traced before.
-            jax.clear_caches()
+            fingerprint.clear_caches(PACKAGES)
             request = RunRequest(
                 state.dynamics, state.physics, state.time, state.step,
                 world.forcing, step, step, averages, (), 0, (), OutputSelection())
             with fingerprint.watch(PACKAGES) as names:
                 Model._run_from_state.lower(model, *request.run_args())
-            outside |= names
+            # What a run writes down about itself is not something to copy.
+            outside |= {n for n in names if not n.startswith("jcm.provenance:")}
     finally:
         for kind, original in originals.items():
             kind.__call__ = original
