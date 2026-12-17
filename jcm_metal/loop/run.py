@@ -913,13 +913,13 @@ def _apply_mlx_out3d_accum(
     ):
         cur_cs = out["_conv_scav_flux"]
         n_cs = int(cscav_mx.shape[0])
-        if len(cur_cs) == n_cs:
-            cs_j = jax.device_put(np.array(cscav_mx, copy=False), mps_dev)
-            cs_slices = _get_unpack_slices_jit(n_cs)(cs_j)
-            out["_conv_scav_flux"] = {
-                sk: cs_slices[pos].reshape(sv.shape).astype(sv.dtype)
-                for pos, (sk, sv) in enumerate(cur_cs.items())
-            }
+        cs_j = jax.device_put(np.array(cscav_mx, copy=False), mps_dev)
+        cs_slices = _get_unpack_slices_jit(n_cs)(cs_j)
+        # The kernel sums one row per tracer it names, in the names' order.
+        out["_conv_scav_flux"] = {
+            name: row.reshape(cur_cs[name].shape).astype(cur_cs[name].dtype)
+            for name, row in zip(sorted(cur_cs), cs_slices, strict=True)
+        }
     return out
 
 
@@ -1847,9 +1847,11 @@ def _integrate(model: Any, request: Any) -> tuple:
             HeterogeneousFreezingAerosol,
         )
 
-        ph_3d = jnp.zeros_like(z_col)
-        ph_1d = jnp.zeros_like(z_col[0])
-        ph_jam = jnp.zeros((1,), dtype=z_col.dtype)
+        # What a kernel puts in the diagnostics for a result it keeps on the
+        # GPU. Not a number, so that a term reading it by mistake is found.
+        ph_3d = jnp.full_like(z_col, jnp.nan)
+        ph_1d = jnp.full_like(z_col[0], jnp.nan)
+        ph_jam = jnp.full((1,), jnp.nan, dtype=z_col.dtype)
         mlx_ph_ids = frozenset({id(ph_3d), id(ph_1d), id(ph_jam)})
         mlx_out3d_placeholders = {
             "cld_3d": ph_3d,
@@ -1950,11 +1952,13 @@ def _integrate(model: Any, request: Any) -> tuple:
 
     post_slot_stub = None
     if has_post_anchor and not need_jax_post_slot:
+        # Not a number, so that a term reading it by mistake is found at once.
+        nan_col = jnp.full_like(z_col, jnp.nan)
         post_slot_stub = {
-            "temperature": z_col,
-            "specific_humidity": z_col,
+            "temperature": nan_col,
+            "specific_humidity": nan_col,
             "tracers": {
-                nm: z_col
+                nm: nan_col
                 for nm in model.physics._slot_names()
                 if nm not in ("temperature", "specific_humidity")
             },

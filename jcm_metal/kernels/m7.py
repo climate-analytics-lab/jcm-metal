@@ -170,9 +170,8 @@ class M7JaxMicrophysicsMirror(TermMirror):
         return unsupported_population(term.spec)
 
     def reads_in_jax(self):
-        """Return the diagnostics of the previous step it reads as JAX arrays."""
-        return frozenset({"clouds", "vertical_diffusion"}
-                         & set(self.term.optional_requires))
+        """Return the previous step's cloud fraction, read as a JAX array."""
+        return frozenset({"clouds"} & set(self.term.optional_requires))
 
     def _column(self, tag: str, arr: Any, ncols: int) -> Any:
         """Return ``arr`` as an MLX column vector, converted again only if it changes."""

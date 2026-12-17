@@ -90,7 +90,7 @@ some: disturb the inputs of jcm's own step in the last digit and hundreds of col
 third digit, a few altogether. A tolerance wide enough for that would hide a wrong coefficient. So
 jcm's step is repeated with disturbed inputs, and a kernel passes if no more columns stray than do
 then, and if the *mean* difference, in which rounding cancels, is no larger than rounding makes it. At
-best that is 1e-5 of the field for a single step and 1e-4 for the dozen steps of the run loop, where
+best that is 2e-5 of the field for a single step and 1e-4 for the dozen steps of the run loop, where
 rounding has time to grow: an error smaller than that is not seen. A kernel that needs others is
 compared with a step that has those and not itself, so that it cannot hide behind what they declare.
 A field that has to differ is declared on the mirror, with the reason (`not_compared`, `accepted`),

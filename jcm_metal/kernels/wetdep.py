@@ -48,7 +48,7 @@ from jcm_metal.loop.staged import (
     jax_to_mx,
 )
 from jcm_metal.mirrors import TermMirror, register
-from jcm_metal.runtime import mx
+from jcm_metal.runtime import mx, to_jax
 
 #: The fused kernels hold one column per thread, in registers.
 MAX_LEVELS = 128
@@ -473,7 +473,7 @@ class WetScavengingMirror(TermMirror):
             wet_updates = self._flux_post(
                 dep_flux_res,
                 {k: dyn_diag[k] for k in dyn_diag if k.startswith("wet_")},
-                dyn_diag.get("_conv_scav_flux") or {})
+                self._scavenged_in_plumes(mlx_ctx, dyn_diag))
             return (acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                     {**dyn_diag, **wet_updates})
 
@@ -555,9 +555,22 @@ class WetScavengingMirror(TermMirror):
         wet_updates = self._flux_post(
             dep_flux,
             {k: dyn_diag[k] for k in dyn_diag if k.startswith("wet_")},
-            dyn_diag.get("_conv_scav_flux") or {})
+            self._scavenged_in_plumes(mlx_ctx, dyn_diag))
         return (acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                 {**dyn_diag, **wet_updates})
+
+    @staticmethod
+    def _scavenged_in_plumes(mlx_ctx, dyn_diag):
+        """Return each tracer's surface flux from convective plumes, in JAX.
+
+        From the convective transport kernel if it ran: it may have left only a
+        stand-in in the diagnostics.
+        """
+        pack = mlx_ctx.get("conv_scav_pack_mx")
+        if pack is None:
+            return dyn_diag.get("_conv_scav_flux") or {}
+        names, rows = pack
+        return {name: to_jax(rows[i]) for i, name in enumerate(names)}
 
     def _deferred_flux(self, acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                        dep_flux_res, state_tr_mx, mlx_ctx, mlx_out3d_accum,
@@ -583,8 +596,8 @@ class WetScavengingMirror(TermMirror):
         if self.term._in_plume_convective:
             cs_pack = mlx_ctx.get("conv_scav_pack_mx")
             if cs_pack is not None:
-                cs_pairs, cs_mx = cs_pack
-                for pos_c, (_, nm_c) in enumerate(cs_pairs):
+                cs_names, cs_mx = cs_pack
+                for pos_c, nm_c in enumerate(cs_names):
                     sp_c = _species_of(nm_c)
                     if sp_c in DEPOSITED_SPECIES:
                         add(sp_c, cs_mx[pos_c])

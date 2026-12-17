@@ -39,11 +39,14 @@ class TermMirror(_registry.TermMirror):
     takes_pending_gravity_waves: ClassVar[bool] = False
 
     def reads_in_jax(self) -> frozenset[str]:
-        """Return diagnostics this mirror reads as ordinary JAX arrays.
+        """Return diagnostics whose column fields this mirror reads as JAX arrays.
 
-        A kernel that computes a diagnostic keeps it on the GPU unless
-        something reads the JAX array. Terms that run as jcm's own code count
-        by what they declare in ``requires``; a mirror counts by this.
+        A kernel that computes a diagnostic keeps its column fields on the GPU
+        unless something reads the JAX arrays. Terms that run as jcm's own code
+        count by what they declare in ``requires``; a mirror counts by this.
+        Surface fields (friction velocity, 10 m wind) are always handed back,
+        so a mirror that reads only those leaves the diagnostic out: naming it
+        here costs a transfer of every column field on every step.
         """
         return frozenset()
 

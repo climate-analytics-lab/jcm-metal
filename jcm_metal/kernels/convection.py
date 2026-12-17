@@ -14,7 +14,11 @@ from jcm.physics.convection.tiedtke_nordeng.types import ConvectionData
 from jcm.physics.diagnostics.moist_air_state import advance_thermo_run
 from jcm.physics_interface import POST_PHYSICS_STATE_KEY, PhysicsTendency
 from jcm_metal.kernels import convection_metal
-from jcm_metal.loop.staged import accum_tracer_dq_mlx, get_col_diag_mlx
+from jcm_metal.loop.staged import (
+    accum_tracer_dq_mlx,
+    get_col_diag_mlx,
+    previous_physics_state,
+)
 from jcm_metal.mirrors import TermMirror, register
 from jcm_metal.runtime import mx
 
@@ -210,6 +214,7 @@ class TiedtkeConvectionMirror(TermMirror):
                 if has_thvsig and vdiff_thvsig_mx is not None
                 else (vdiff_diag.thv_sigma if has_thvsig else None)
             )
+            post = previous_physics_state(dyn_diag, mlx_ctx)
             prep_fn = _get_conv_prep_jit(
                 has_thermo=has_thermo,
                 has_eff_evap=has_eff_evap,

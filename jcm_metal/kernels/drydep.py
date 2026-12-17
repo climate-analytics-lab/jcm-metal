@@ -50,10 +50,6 @@ class _DryDepositionMirror(TermMirror):
             return "its population carries a cloud-borne phase"
         return unsupported_population(term._spec)
 
-    def reads_in_jax(self):
-        """Return the previous step's friction velocity it reads as a JAX array."""
-        return frozenset({"vertical_diffusion"})
-
     def _fractions(self, terrain, ncols):
         """Return CAM's land-cover fractions per column, as MLX."""
         frac_raw = self.term._fractions.get_value()

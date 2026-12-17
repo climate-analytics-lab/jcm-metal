@@ -20,6 +20,7 @@ from jcm_metal.loop.staged import (
     accum_tracer_dq_mlx,
     get_col_diag_mlx,
     jax_to_mx,
+    previous_physics_state,
 )
 from jcm_metal.mirrors import TermMirror, register
 from jcm_metal.runtime import mx
@@ -271,7 +272,7 @@ class Lohmann2MMicrophysicsMirror(TermMirror):
                 "clouds": dyn_diag["clouds"],
             }
             if has_pps:
-                pps = dyn_diag[POST_PHYSICS_STATE_KEY]
+                pps = previous_physics_state(dyn_diag, mlx_ctx)
                 sub_diag[POST_PHYSICS_STATE_KEY] = {
                     **pps,
                     "tracers": {

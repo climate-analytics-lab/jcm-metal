@@ -35,7 +35,7 @@ from jcm.terrain import TerrainData
 
 from jcm_metal import runtime
 from jcm_metal.mirrors import REGISTRY, Selection, class_path
-from jcm_metal.runtime import metal_kernel, mx
+from jcm_metal.runtime import metal_kernel, mx, to_jax
 
 #: jcm terms that run as JAX and read only the surface-level fields of these
 #: diagnostics. Their kernels always hand those back, so such a reader does not
@@ -92,6 +92,40 @@ def jax_to_mx(arr_j: Any) -> Any:
     if a.flags.c_contiguous and a.dtype in (np.float32, np.int32, np.uint8):
         return mx.from_dlpack(a)
     return mx.array(a)
+
+
+def previous_physics_state(
+    dyn_diag: dict[str, Any], mlx_ctx: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Return the state the previous step's physics left, as JAX arrays.
+
+    The run loop keeps that state on the GPU and fills its entry in the
+    diagnostics only when a term without a mirror reads it there, so a kernel
+    must not read the entry itself. Once there is a previous step, this makes
+    the arrays from the GPU's copy. Before that the entry is as jcm made it.
+    """
+    entry = dyn_diag.get(POST_PHYSICS_STATE_KEY)
+    if entry is None or not mlx_ctx.get("prev_post_valid"):
+        return entry
+    temperature = mlx_ctx.get("prev_post_temp_mx")
+    rows = mlx_ctx.get("prev_x0_sync_mx")
+    position = mlx_ctx.get("x0_pos_map") or {}
+    names = ("specific_humidity", *entry["tracers"])
+    if temperature is None or rows is None or not all(n in position for n in names):
+        return entry
+
+    def row(name):
+        values = rows[position[name]]
+        if name == "specific_humidity" or name in _NON_NEGATIVE_TRACERS:
+            values = mx.maximum(values, 0.0)
+        return to_jax(values)
+
+    return {
+        "temperature": to_jax(temperature),
+        "specific_humidity": row("specific_humidity"),
+        "tracers": {name: row(name) for name in entry["tracers"]},
+        "valid": jnp.ones((), dtype=jnp.float32),
+    }
 
 
 def get_col_diag_mlx(
@@ -1131,7 +1165,7 @@ def _step_settings(physics: Any, selection: Selection) -> dict[str, Any]:
 
     The ``*_jax_readers`` are the names of the terms that read a kernel's
     result as a JAX array. A kernel with no such reader keeps the result on the
-    GPU and puts zeros of the right shape in the diagnostics. That is only done
+    GPU and puts NaNs of the right shape in the diagnostics. That is only done
     with every mirror in use: a model in which some have stepped aside runs
     slower, and needs no analysis of who reads what.
     """

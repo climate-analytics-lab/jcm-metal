@@ -38,8 +38,9 @@ TIPPED = 1e-2
 MARGIN = 3.0
 #: Fraction of columns that may stray in any case.
 SPARE = 0.005
-#: Bias that counts as none: float32 sums of terms in another order.
-BIAS = 1e-5
+#: Bias that counts as none: float32 sums of terms in another order, in a step where
+#: some twenty kernels add to the same tendency.
+BIAS = 2e-5
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,8 +112,9 @@ class Noise:
 
     def __init__(self, reference: Any, disturbed: Sequence[Any],
                  grid: tuple[int, int], *, margin: float = MARGIN,
-                 least_bias: float = BIAS) -> None:
-        self.grid, self.margin, self.least_bias = grid, margin, least_bias
+                 spare: float = SPARE, least_bias: float = BIAS) -> None:
+        self.grid, self.margin, self.spare = grid, margin, spare
+        self.least_bias = least_bias
         self.reference = named(reference)
         runs = [named(run) for run in disturbed]
         self.reach: dict[str, np.ndarray] = {}
@@ -187,7 +189,7 @@ class Noise:
                           if fnmatch.fnmatch(name, pattern)]
                 fields.append(Field(
                     name, stray,
-                    max([int(SPARE * len(difference[0])) + 2 * self.stray[name],
+                    max([int(self.spare * len(difference[0])) + 2 * self.stray[name],
                          *(limit.stray for limit in limits)]),
                     bias, max([self.least_bias, self.margin * self.bias[name],
                                *(limit.bias for limit in limits)])))

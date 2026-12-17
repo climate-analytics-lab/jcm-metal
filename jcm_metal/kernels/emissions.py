@@ -284,6 +284,9 @@ class ResetEmissionFluxesMirror(_EmissionMirror):
         mlx_ctx["_emi_diag_1d_mx"] = {}
         mlx_ctx["_emi_species_seeded"] = False
         mlx_ctx["_emi_reset_done"] = True
+        # The deposition kernels may then keep their fluxes in the loop's sums
+        # on the GPU: there is nothing in the diagnostics to add them to.
+        mlx_ctx["flux_reset_done"] = True
         # "The diagnostics are zero" holds until the queue is flushed, and the
         # loop flushes before any stage that could add to them as JAX.
         mlx_ctx["emi_pending"] = True
@@ -323,10 +326,6 @@ class SeaSaltEmissionsMirror(_EmissionMirror):
                 np.sum(np.where(cs_mask, weighted * mass, 0.0), axis=-1),
             ], axis=0)
             self._band_sums = mx.array(sums.astype(np.float32))
-
-    def reads_in_jax(self):
-        """Return the diagnostic holding the 10 m wind."""
-        return frozenset({"vertical_diffusion"})
 
     def __call__(self, *, vec_state, acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                  mlx_ctx, tr_idx_map, dyn_diag, forcing, terrain, **_):
@@ -409,10 +408,6 @@ class DmsEmissionsMirror(_EmissionMirror):
 
     reference = "jcm.physics.aerosol.jam.emissions.dms:DmsEmissions"
 
-    def reads_in_jax(self):
-        """Return the diagnostic holding the 10 m wind."""
-        return frozenset({"vertical_diffusion"})
-
     def __call__(self, *, vec_state, acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                  mlx_ctx, tr_idx_map, dyn_diag, forcing, terrain, **_):
         ncols = int(vec_state.temperature.shape[1])
@@ -461,8 +456,8 @@ class DustEmissionsMirror(_EmissionMirror):
         self._static: tuple | None = None
 
     def reads_in_jax(self):
-        """Return the diagnostics holding the 10 m wind and the land state."""
-        return frozenset({"vertical_diffusion", SLIM_LAND_KEY})
+        """Return the diagnostic holding the land state."""
+        return frozenset({SLIM_LAND_KEY})
 
     def _param_tables(self, p: Any) -> tuple[Any, Any, Any, Any]:
         """Return ``(weights, alpha, threshold velocity, residual wetness)`` in MLX."""

@@ -44,11 +44,11 @@ def _raw_conv_pack(has_csr: bool, with_vdiff: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _scavenged_flux(scav_pairs: tuple[tuple[int, str], ...]):
-    """Return a jitted function naming the scavenged surface flux of each tracer."""
+def _scavenged_flux(names: tuple[str, ...]):
+    """Return a jitted function naming the rows of the scavenged surface flux."""
     @jax.jit
-    def name_them(scav_flux):
-        return {nm: scav_flux[k] for k, nm in scav_pairs}
+    def name_them(rows):
+        return {name: rows[i] for i, name in enumerate(names)}
 
     return name_them
 
@@ -72,11 +72,14 @@ class ConvectiveTracerTransportMirror(TermMirror):
     def __init__(self, term):
         super().__init__(term)
         self._params_cache = None
-        # The tracers that publish a scavenged surface flux: those with a
-        # positive in-condensate fraction.
+        # The tracers that publish a scavenged surface flux, those with a
+        # positive in-condensate fraction, and their rows in the kernel's
+        # result. By name, which is the order the run loop finds them in.
         csr = term._csr_conv
-        self._scav_pairs = (() if csr is None else tuple(
-            (k, nm) for k, nm in enumerate(term._tracer_names) if csr[k] > 0.0))
+        scavenged = {} if csr is None else {
+            nm: k for k, nm in enumerate(term._tracer_names) if csr[k] > 0.0}
+        self._scav_names = tuple(sorted(scavenged))
+        self._scav_rows = [scavenged[nm] for nm in self._scav_names]
 
     def can_fuse(self, vdiff_term, mirrors) -> bool:
         """Return whether ``vdiff_term``, run just before this, may share kernels with it.
@@ -135,16 +138,20 @@ class ConvectiveTracerTransportMirror(TermMirror):
     def _publish_scavenging(self, acc_u, acc_v, acc_t, acc_q, acc_tr_mx, scav_mx,
                             dyn_diag, mlx_ctx, mps_dev):
         """Hand the scavenged surface flux on: pending on the GPU, or as JAX arrays."""
-        mlx_ctx["conv_scav_pack_mx"] = (self._scav_pairs, scav_mx)
+        scav_mx = mx.take(scav_mx, mx.array(self._scav_rows, dtype=mx.int32), axis=0)
+        mlx_ctx["conv_scav_pack_mx"] = (self._scav_names, scav_mx)
         accum = mlx_ctx.get("mlx_out3d_accum")
         if accum is not None:
             prev = accum.get("conv_scav_1d")
             accum["conv_scav_1d"] = scav_mx if prev is None else prev + scav_mx
             if not mlx_ctx.get("materialize_final_carry", False):
-                return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
+                stand_in = mlx_ctx["mlx_out3d_placeholders"]["cld_1d"]
+                return (acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
+                        {**dyn_diag, "_conv_scav_flux": {
+                            nm: stand_in for nm in self._scav_names}})
         mx.eval(acc_tr_mx, scav_mx)
         scav_flux = jax.device_put(np.array(scav_mx, copy=False), mps_dev)
-        scav = _scavenged_flux(self._scav_pairs)(scav_flux)
+        scav = _scavenged_flux(self._scav_names)(scav_flux)
         return (acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                 {**dyn_diag, "_conv_scav_flux": scav})
 
@@ -158,7 +165,7 @@ class ConvectiveTracerTransportMirror(TermMirror):
         if self.term._csr_conv is not None:
             zeros = jnp.zeros((ncols,), dtype=jnp.float32)
             dyn_diag = {**dyn_diag, "_conv_scav_flux": {
-                nm: zeros for _, nm in self._scav_pairs}}
+                nm: zeros for nm in self._scav_names}}
         return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, dyn_diag
 
     def __call__(self, *, vec_state, state_tr_mx, acc_u, acc_v, acc_t, acc_q,
