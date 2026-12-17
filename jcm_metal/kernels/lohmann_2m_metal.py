@@ -1,36 +1,106 @@
-"""Coalesced Apple Silicon Metal column kernel for Lohmann 2M cloud microphysics.
+"""Apple Silicon Metal column kernel for the Lohmann two-moment cloud microphysics.
 
-Executes the full ECHAM6-HAM two-moment column process chain (`Sections 1-8` of
-`cloud_microphysics_2m`) in a single GPU dispatch (`1` thread per atmospheric
-column = `ncols` threads) directly on native `(nlev, ncols)` layout:
+One GPU thread per atmospheric column runs the whole ECHAM6-HAM process chain
+of ``cloud_microphysics_2m`` (sections 1 to 8) on the native ``(nlev, ncols)``
+layout. Per-level carries, column integrals and the cloud-base run state stay
+in registers, and the tendency assembly runs inline at each level, so the
+column costs one dispatch.
 
-- Eliminates the `28`-input `(nlev, ncols) -> (ncols, nlev)` pre-transposes,
-  the `47`-step unrolled `lax.scan` graph (`>2,000` Metal kernel launches), and
-  the `20`-output `(ncols, nlev) -> (nlev, ncols)` post-transposes.
-- Keeps all per-level carry variables, column integrals, and cloud-base run
-  state strictly in scalar GPU registers (`0` thread-local stack arrays),
-  executing Section 8 (`update_tendencies_and_important_vars`) inline at each
-  level `k` with stride-`1` coalesced global reads and writes across `ncols`.
-- Used only for concrete (non-traced) float32 forward calls on the `mps`
-  backend; `@jax.jit`, `jax.grad`, `vmap`, and float64 calls execute the pure
-  JAX `cloud_microphysics_2m` path unchanged.
+The kernel covers the configuration of the aerosol-coupled hosts: Karcher &
+Lohmann cirrus nucleation (``nic_cirrus == 2``) and the freezing aerosol that
+the ice-nucleation kernel publishes. The mirror that feeds it is in
+:mod:`jcm_metal.kernels.lohmann_2m`.
 """
+
 
 from __future__ import annotations
 
 from typing import Any
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 
 import jcm.constants as c
-from ..lohmann_2m_params import AerosolFreeFreezing, CloudParams2M
+from jcm.physics.clouds.lohmann_2m.precip import _KK2000_CDNC_EXPO
+from jcm.physics.clouds.lohmann_2m_params import CloudParams2M
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
-_KERNEL_CACHE: dict[tuple[int, int, int, int, int, int], Any] = {}
+_KERNEL_CACHE: dict[tuple[int, int, int, int], Any] = {}
+
+#: Scheme parameters in the order the kernel reads them: ``(kernel variable,
+#: CloudParams2M field)``. Only parameters the kernel uses are packed.
+_PARAMETERS = (
+    ("p_tmelt", "tmelt"),
+    ("p_grav", "grav"),
+    ("p_cthomi", "cthomi"),
+    ("p_cn0s", "cn0s"),
+    ("p_crhoi", "crhoi"),
+    ("p_crhosno", "crhosno"),
+    ("p_ccsaut", "ccsaut"),
+    ("p_ccraut", "ccraut"),
+    ("p_ceffmax", "ceffmax"),
+    ("p_ceffmin", "ceffmin"),
+    ("p_ccwmin", "ccwmin"),
+    ("p_cqtmin", "cqtmin"),
+    ("p_cvtfall", "cvtfall"),
+    ("p_epsec", "epsec"),
+    ("p_xsec", "xsec"),
+    ("p_eps", "eps"),
+    ("p_deps", "d_epsilon"),
+    ("p_mi", "mi"),
+    ("p_rivm1", "ri_vol_mean_1"),
+    ("p_rivm2", "ri_vol_mean_2"),
+    ("p_alfa1", "alfased_1"),
+    ("p_alfa2", "alfased_2"),
+    ("p_alfa3", "alfased_3"),
+    ("p_beta1", "betased_1"),
+    ("p_beta2", "betased_2"),
+    ("p_beta3", "betased_3"),
+    ("p_cdnc_up", "cdnc_min_upper"),
+    ("p_cdnc_lo", "cdnc_min_lower"),
+    ("p_rcd_max", "rcd_vol_max"),
+    ("p_cdnc_fix", "cdnc_min_fixed"),
+    ("p_act_smooth", "activation_smoothing"),
+    ("p_icemin", "icemin"),
+    ("p_icemax", "icemax"),
+    ("p_fall", "fall"),
+    ("p_eff2mvr", "conv_effr2mvr"),
+    ("p_clc_min", "clc_min"),
+    ("p_exm1_1", "exm1_1"),
+    ("p_exp_1", "exp_1"),
+    ("p_cdnc_expo", "ccraut_cdnc_expo"),
+    ("p_fcolleff", "fact_coll_eff"),
+    ("p_ftke", "fact_tke"),
+    ("p_cauloc", "cauloc"),
+    ("p_clmin", "clmin"),
+    ("p_clmax", "clmax"),
+    ("p_fact_pk", "fact_PK"),
+    ("p_pow_pk", "pow_PK"),
+    ("p_pirho_rcp", "pirho_rcp"),
+    ("p_cap", "cap"),
+    ("p_cons4", "cons4"),
+    ("p_imm_du", "immersion_coefficient_dust"),
+    ("p_imm_bc", "immersion_coefficient_bc"),
+)
+
+#: ``jcm.constants`` fields, packed after the parameters.
+_CONSTANTS = (
+    ("c_alhc", "alhc"),
+    ("c_alhs", "alhs"),
+    ("c_cpd", "cpd"),
+    ("c_cpv", "cpv"),
+    ("c_rd", "rd"),
+    ("c_rv", "rv"),
+    ("c_vtmpc1", "vtmpc1"),
+    ("c_tmelt", "tmelt"),
+    ("c_grav", "grav"),
+    ("c_rgrav", "rgrav"),
+    ("c_rhow", "rhow"),
+    ("c_ak", "ak"),
+    ("c_p0s1", "p0s1_bg"),
+)
+
 
 _HEADER = r"""
 #include <metal_stdlib>
@@ -299,13 +369,16 @@ def _as_f32_mx(x: Any):
 
 def _get_2m_kernel(
     nlev: int,
-    nic_cirrus: int,
     ldyn_cdnc_min: int,
-    frz_mode: int,
     pub_wetdep: int,
-    mlx_split: int = 0,
+    mlx_split: int,
 ):
-    key = (nlev, nic_cirrus, ldyn_cdnc_min, frz_mode, pub_wetdep, mlx_split)
+    """Build the kernel for one level count and variant (cached).
+
+    ``mlx_split`` 1 reads a packed ``in_3d`` stack made by a JAX prep function;
+    2 reads the fields the other kernels left on the GPU directly.
+    """
+    key = (nlev, ldyn_cdnc_min, pub_wetdep, mlx_split)
     kern = _KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
@@ -313,7 +386,6 @@ def _get_2m_kernel(
     if mlx_split == 2:
         header_in_src = """
         uint ncols = uint(meta_i[0]);
-        bool use_carry = (params_f[77] > 0.5f);
         if (col >= ncols) return;
         uint qc_idx_m = uint(meta_i[1]);
         uint qi_idx_m = uint(meta_i[2]);
@@ -406,17 +478,6 @@ def _get_2m_kernel(
                         float dqnc_b = (xqnc_b - qncm1_b) + dt * acc_tr[qnc_idx_m * plane + b_idx];
                         float cfprev_b = cf_prev_in[b_idx];
         """
-        frz0_src = """
-                        fdusol_k = ice_nuc_in[0 * plane + idx];
-                        fduai_k = ice_nuc_in[1 * plane + idx];
-                        fduci_k = ice_nuc_in[2 * plane + idx];
-                        fbcsol_k = ice_nuc_in[3 * plane + idx];
-                        fbcins_k = ice_nuc_in[4 * plane + idx];
-                        rwki_k = ice_nuc_in[5 * plane + idx];
-                        rwai_k = ice_nuc_in[6 * plane + idx];
-                        rwci_k = ice_nuc_in[7 * plane + idx];
-        """
-        inp_ext_src = "float inp_ext = 0.0f;"
         live_out_src = """
             float qnc_post_k = max(qnc_raw_k + dt * dqncdt_k, 0.0f);
             live_3d[0 * plane + idx] = dtedt_fin;
@@ -428,10 +489,9 @@ def _get_2m_kernel(
                 out_3d[24 * plane + idx] = x_qni_k;
             }
         """
-    elif mlx_split != 0:
+    else:
         header_in_src = """
         uint ncols = uint(ncols_buf[0]);
-        bool use_carry = (MLX_SPLIT != 0) && (params_f[77] > 0.5f);
         if (col >= ncols) return;
         """
         conv_base_src = """
@@ -494,17 +554,6 @@ def _get_2m_kernel(
                         float dqnc_b = (xqnc_b - qncm1_b) + dt * p_cld[2 * plane + b_idx];
                         float cfprev_b = in_3d[16 * plane + b_idx];
         """
-        frz0_src = """
-                        fdusol_k = ice_nuc_in[0 * plane + idx];
-                        fduai_k = ice_nuc_in[1 * plane + idx];
-                        fduci_k = ice_nuc_in[2 * plane + idx];
-                        fbcsol_k = ice_nuc_in[3 * plane + idx];
-                        fbcins_k = ice_nuc_in[4 * plane + idx];
-                        rwki_k = ice_nuc_in[5 * plane + idx];
-                        rwai_k = ice_nuc_in[6 * plane + idx];
-                        rwci_k = ice_nuc_in[7 * plane + idx];
-        """
-        inp_ext_src = "float inp_ext = 0.0f;"
         live_out_src = """
             float qnc_post_k = max(qnc_raw_k + dt * dqncdt_k, 0.0f);
             live_3d[0 * plane + idx] = dtedt_fin;
@@ -516,164 +565,33 @@ def _get_2m_kernel(
                 out_3d[24 * plane + idx] = x_qni_k;
             }
         """
-    else:
-        header_in_src = """
-        uint ncols = uint(ncols_buf[0]);
-        bool use_carry = false;
-        if (col >= ncols) return;
-        """
-        conv_base_src = """
-        float conv_base_act = in_col[0 * ncols + col];
-        bool has_conv_base = (in_col[1 * ncols + col] > 0.5f);
-        """
-        read_tqp_src = """
-            float t_m1_k = in_3d[0 * plane + idx];
-            float q_m1_k = in_3d[1 * plane + idx];
-            float p_k = in_3d[2 * plane + idx];
-        """
-        scan_base_cond_src = "in_3d[7 * plane + uint(kb + 1) * ncols + col] >= p_epsec"
-        read_base_head_src = """
-                    float tm1_b = in_3d[0 * plane + b_idx];
-                    if (tm1_b > p_cthomi) {
-                        float qm1_b = in_3d[1 * plane + b_idx];
-                        float p_b = in_3d[2 * plane + b_idx];
-                        float cf_b = in_3d[7 * plane + b_idx];
-        """
-        inp_ext_src = "float inp_ext = in_3d[24 * plane + idx];"
-        read_k_src = """
-            float qc_m1_k = in_3d[3 * plane + idx];
-            float qi_m1_k = in_3d[4 * plane + idx];
-            float qnc_m1_k = in_3d[5 * plane + idx];
-            float qni_m1_k = in_3d[6 * plane + idx];
-            float cf_in_k = in_3d[7 * plane + idx];
-            float rho_k = in_3d[8 * plane + idx];
-            float dz_k = in_3d[9 * plane + idx];
-            float tke_k = in_3d[10 * plane + idx];
-            float act_pot_k = in_3d[11 * plane + idx];
-            float dT_up_k = in_3d[12 * plane + idx];
-            float dq_up_k = in_3d[13 * plane + idx];
-            float dqc_up_k = in_3d[14 * plane + idx];
-            float dqi_up_k = in_3d[15 * plane + idx];
-            float dqnc_up_k = in_3d[16 * plane + idx];
-            float dqni_up_k = in_3d[17 * plane + idx];
-            float det_qc_k = in_3d[18 * plane + idx];
-            float det_qi_k = in_3d[19 * plane + idx];
-            float papnx_or_inpdep_k = in_3d[20 * plane + idx];
-            float vervel_k = in_3d[21 * plane + idx];
-            bool zauloc_off_k = (in_3d[22 * plane + idx] > 0.5f);
-            float cf_prev_k = in_3d[23 * plane + idx];
-        """
-        read_base_src = """
-                        float qcm1_b = in_3d[3 * plane + b_idx];
-                        float qncm1_b = in_3d[5 * plane + b_idx];
-                        float rho_b = in_3d[8 * plane + b_idx];
-                        float apot_b = in_3d[11 * plane + b_idx];
-                        float dqc_b = in_3d[14 * plane + b_idx];
-                        float dqnc_b = in_3d[16 * plane + b_idx];
-                        float cfprev_b = in_3d[23 * plane + b_idx];
-        """
-        frz0_src = """
-                        fdusol_k = in_3d[24 * plane + idx];
-                        fduai_k = in_3d[25 * plane + idx];
-                        fduci_k = in_3d[26 * plane + idx];
-                        fbcsol_k = in_3d[27 * plane + idx];
-                        fbcins_k = in_3d[28 * plane + idx];
-                        rwki_k = in_3d[29 * plane + idx];
-                        rwai_k = in_3d[30 * plane + idx];
-                        rwci_k = in_3d[31 * plane + idx];
-        """
-        live_out_src = ""
+
+    # The eight freezing-aerosol fields the ice-nucleation kernel leaves in
+    # ``ice_nuc_in`` (slots 0-7; slot 8 is the cirrus aerosol number).
+    frz0_src = "\n".join(
+        f"{name}_k = ice_nuc_in[{slot} * plane + idx];"
+        for slot, name in enumerate(
+            ("fdusol", "fduai", "fduci", "fbcsol", "fbcins",
+             "rwki", "rwai", "rwci")))
+
+    unpack = "\n".join(
+        f"        float {name} = params_f[{i}];"
+        for i, (name, _) in enumerate(_PARAMETERS + _CONSTANTS, start=1))
+    carry = 1 + len(_PARAMETERS) + len(_CONSTANTS)
 
     src = f"""
         const int NLEV = {nlev};
-        const int NIC_CIRRUS = {nic_cirrus};
         const int LDYN_CDNC = {ldyn_cdnc_min};
-        const int FRZ_MODE = {frz_mode};
         const int PUB_WETDEP = {pub_wetdep};
-        const int MLX_SPLIT = {mlx_split};
 
         uint col = thread_position_in_grid.x;
         {header_in_src}
         uint plane = uint(NLEV) * ncols;
 
-        // Unpack CloudParams2M + live jcm.constants from params_f[75].
+        // Packed scheme parameters and live jcm.constants (see pack_params_f).
         float dt = params_f[0];
-        float p_tmelt = params_f[1];
-        float p_grav = params_f[2];
-        float p_cthomi = params_f[3];
-        float p_cn0s = params_f[4];
-        float p_crhoi = params_f[5];
-        float p_crhosno = params_f[6];
-        float p_ccsaut = params_f[7];
-        float p_ccraut = params_f[8];
-        float p_ceffmax = params_f[9];
-        float p_ceffmin = params_f[10];
-        float p_ccwmin = params_f[11];
-        float p_cqtmin = params_f[12];
-        float p_cvtfall = params_f[13];
-        float p_epsec = params_f[14];
-        float p_xsec = params_f[15];
-        float p_eps = params_f[16];
-        float p_deps = params_f[17];
-        float p_mi = params_f[18];
-        float p_rivm1 = params_f[19];
-        float p_rivm2 = params_f[20];
-        float p_alfa1 = params_f[21];
-        float p_alfa2 = params_f[22];
-        float p_alfa3 = params_f[23];
-        float p_beta1 = params_f[24];
-        float p_beta2 = params_f[25];
-        float p_beta3 = params_f[26];
-        float p_cdnc_up = params_f[27];
-        float p_cdnc_lo = params_f[28];
-        float p_rcd_max = params_f[29];
-        float p_cdnc_fix = params_f[30];
-        float p_act_smooth = params_f[31];
-        float p_icemin = params_f[32];
-        float p_icemax = params_f[33];
-        float p_cir_rmin = params_f[34];
-        float p_fall = params_f[36];
-        float p_rhoice = params_f[37];
-        float p_eff2mvr = params_f[38];
-        float p_clc_min = params_f[39];
-        float p_exm1_1 = params_f[40];
-        float p_exp_1 = params_f[41];
-        float p_cdnc_expo = params_f[42];
-        float p_fcolleff = params_f[43];
-        float p_ftke = params_f[44];
-        float p_cauloc = params_f[45];
-        float p_clmin = params_f[46];
-        float p_clmax = params_f[47];
-        float p_fact_pk = params_f[48];
-        float p_pow_pk = params_f[49];
-        float p_pirho_rcp = params_f[50];
-        float p_cap = params_f[51];
-        float p_cons4 = params_f[52];
-        float p_naer_crs = params_f[53];
-        float p_imm_du = params_f[54];
-        float p_imm_bc = params_f[55];
-        float p_ccn_fdusol = params_f[56];
-        float p_ccn_fduai = params_f[57];
-        float p_ccn_fduci = params_f[58];
-        float p_ccn_fbcsol = params_f[59];
-        float p_ccn_fbcins = params_f[60];
-        float p_ccn_rwki = params_f[61];
-        float p_ccn_rwai = params_f[62];
-        float p_ccn_rwci = params_f[63];
-
-        float c_alhc = params_f[64];
-        float c_alhs = params_f[65];
-        float c_cpd = params_f[66];
-        float c_cpv = params_f[67];
-        float c_rd = params_f[68];
-        float c_rv = params_f[69];
-        float c_vtmpc1 = params_f[70];
-        float c_tmelt = params_f[71];
-        float c_grav = params_f[72];
-        float c_rgrav = params_f[73];
-        float c_rhow = params_f[74];
-        float c_ak = params_f[75];
-        float c_p0s1 = params_f[76];
+{unpack}
+        bool use_carry = (params_f[{carry}] > 0.5f);
 
         float rd_over_rv = c_rd / c_rv;
         float rv_over_rd = c_rv / c_rd;
@@ -876,49 +794,45 @@ def _get_2m_kernel(
             float adc_k = pow(p_k / 30000.0f, -0.178f) * pow(t_m1_k / 233.0f, -0.394f);
             bool melt_k = t_m1_k > p_tmelt;
 
-            // Kaercher-Lohmann cirrus homogeneous nucleation (nic_cirrus == 2).
+            // Kaercher-Lohmann cirrus homogeneous nucleation.
             float cirrus_pnicex_k = 0.0f;
             float cirrus_avail_k = 0.0f;
             float zninucl_k = 0.0f;
             float zqinucl_k = 0.0f;
-            if (NIC_CIRRUS == 2) {{
-                float sice_k = max(q_m1_k / max(qsi_k, p_eps) - 1.0f, 0.0f);
-                float zicncq_early = icnc0_k + znidetr_k;
-                float apn_cm3 = max(1.0e-6f * (papnx_or_inpdep_k - zicncq_early), 1.0e-6f);
-                float cir_ri_raw = 0.0f;
-                xfrzmstr_f32(
-                    sice_k, verv_k, apn_cm3, t_m1_k, p_k, dt,
-                    p_cthomi, p_eps, cir_ri_raw, cirrus_pnicex_k
-                );
-                cirrus_avail_k = apn_cm3 * 1.0e6f;
-                zninucl_k = min(cirrus_pnicex_k, cirrus_avail_k);
+            float sice_k = max(q_m1_k / max(qsi_k, p_eps) - 1.0f, 0.0f);
+            float zicncq_early = icnc0_k + znidetr_k;
+            float apn_cm3 = max(1.0e-6f * (papnx_or_inpdep_k - zicncq_early), 1.0e-6f);
+            float cir_ri_raw = 0.0f;
+            xfrzmstr_f32(
+                sice_k, verv_k, apn_cm3, t_m1_k, p_k, dt,
+                p_cthomi, p_eps, cir_ri_raw, cirrus_pnicex_k
+            );
+            cirrus_avail_k = apn_cm3 * 1.0e6f;
+            zninucl_k = min(cirrus_pnicex_k, cirrus_avail_k);
 
-                // karcher_lohmann_deposition_rate
-                float zri = max((cir_ri_raw >= p_epsec) ? cir_ri_raw : zrid_k, 1.0e-6f);
-                bool ll_ice_kl = (qi_m1_k > 0.0f) && (cf_k > p_clc_min);
-                float icnc_bef = zicncq_early + zninucl_k;
-                float icnc_fl = ll_ice_kl ? max(icnc_bef, p_icemin) : icnc_bef;
-                float zmmean_kl = ll_ice_kl
-                    ? max(rho_k * qi_m1_k / (max(icnc_fl, p_eps) * max(cf_k, p_clc_min)), p_mi)
-                    : p_mi;
-                bool sm_kl = zmmean_kl < p_rivm1;
-                bool md_kl = (!sm_kl) && (zmmean_kl < p_rivm2);
-                float al_kl = md_kl ? p_alfa3 : (sm_kl ? p_alfa1 : p_alfa2);
-                float be_kl = md_kl ? p_beta3 : (sm_kl ? p_beta1 : p_beta2);
-                float xifall_kl = p_fall * al_kl * pow(zmmean_kl, be_kl) * adc_k;
-                float zastbsti = (c_alhs * (c_alhs / (c_rv * t_m1_k) - 1.0f) / (zkair * t_m1_k)
-                                  + c_rv * t_m1_k / max(zdv * esi_k, p_epsec));
-                float zgtp = 1.0f / (rho_k * zastbsti);
-                float zvth = sqrt(8.0f * 1.38e-23f * t_m1_k / (PI_F64 * 2.992e-26f));
-                float zb2 = 0.25f * 0.5f * zvth / zdv;
-                float zfuchs = 1.0f / (1.0f + zb2 * zri);
-                float zre = 2.0f * rho_k * zri * xifall_kl / visc_k;
-                float zfre = ll_ice_kl ? (1.0f + 0.229f * sqrt(max(zre, 0.0f))) : 1.0f;
-                zqinucl_k = 4.0f * PI_F64 * zri * sice_k * icnc_fl * zfre * zgtp * zfuchs * 0.5f * dt;
-                zqinucl_k = max(min(zqinucl_k, q_m1_k - qsi_k), -qi_m1_k);
-            }} else {{
-                cirrus_pnicex_k = papnx_or_inpdep_k;
-            }}
+            // karcher_lohmann_deposition_rate
+            float zri = max((cir_ri_raw >= p_epsec) ? cir_ri_raw : zrid_k, 1.0e-6f);
+            bool ll_ice_kl = (qi_m1_k > 0.0f) && (cf_k > p_clc_min);
+            float icnc_bef = zicncq_early + zninucl_k;
+            float icnc_fl = ll_ice_kl ? max(icnc_bef, p_icemin) : icnc_bef;
+            float zmmean_kl = ll_ice_kl
+                ? max(rho_k * qi_m1_k / (max(icnc_fl, p_eps) * max(cf_k, p_clc_min)), p_mi)
+                : p_mi;
+            bool sm_kl = zmmean_kl < p_rivm1;
+            bool md_kl = (!sm_kl) && (zmmean_kl < p_rivm2);
+            float al_kl = md_kl ? p_alfa3 : (sm_kl ? p_alfa1 : p_alfa2);
+            float be_kl = md_kl ? p_beta3 : (sm_kl ? p_beta1 : p_beta2);
+            float xifall_kl = p_fall * al_kl * pow(zmmean_kl, be_kl) * adc_k;
+            float zastbsti = (c_alhs * (c_alhs / (c_rv * t_m1_k) - 1.0f) / (zkair * t_m1_k)
+                              + c_rv * t_m1_k / max(zdv * esi_k, p_epsec));
+            float zgtp = 1.0f / (rho_k * zastbsti);
+            float zvth = sqrt(8.0f * 1.38e-23f * t_m1_k / (PI_F64 * 2.992e-26f));
+            float zb2 = 0.25f * 0.5f * zvth / zdv;
+            float zfuchs = 1.0f / (1.0f + zb2 * zri);
+            float zre = 2.0f * rho_k * zri * xifall_kl / visc_k;
+            float zfre = ll_ice_kl ? (1.0f + 0.229f * sqrt(max(zre, 0.0f))) : 1.0f;
+            zqinucl_k = 4.0f * PI_F64 * zri * sice_k * icnc_fl * zfre * zgtp * zfuchs * 0.5f * dt;
+            zqinucl_k = max(min(zqinucl_k, q_m1_k - qsi_k), -qi_m1_k);
 
             // 3.1a Melt falling snow/ice flux entering the level.
             float ztdif_mlt = max(0.0f, t_m1_k - c_tmelt);
@@ -1080,10 +994,7 @@ def _get_2m_kernel(
             float zifrac = clamp(zxib / max(tot_ic, p_epsec), 0.0f, 1.0f);
             float ice_wt = lo2 ? 1.0f : 0.0f;
             float zcnd = dissip ? (zqcdif * (1.0f - zifrac)) : ((1.0f - ice_wt) * zqcdif);
-            float zdep = dissip ? (zqcdif * zifrac) : (ice_wt * zqcdif);
-            if (NIC_CIRRUS == 2) {{
-                zdep = dissip ? (zqinucl_k * zifrac) : (ice_wt * zqinucl_k);
-            }}
+            float zdep = dissip ? (zqinucl_k * zifrac) : (ice_wt * zqinucl_k);
 
             // 5.4 Supersaturation corrections.
             float t_tmp = ztp1 + lvdcp_k * zcnd + lsdcp_k * zdep;
@@ -1123,21 +1034,10 @@ def _get_2m_kernel(
 
             float dep_inc = 0.0f;
             if (lo2_dc) {{
-                if (NIC_CIRRUS == 1) {{
-                    if (ll2_dc) dep_inc = ztmp1_dc;
-                }} else {{
-                    if (ll5_dc && ll2_dc) dep_inc = ztmp1_dc;
-                    else if ((!ll5_dc) && ll3_dc) dep_inc = ztmp2_dc;
-                }}
+                if (ll5_dc && ll2_dc) dep_inc = ztmp1_dc;
+                else if ((!ll5_dc) && ll3_dc) dep_inc = ztmp2_dc;
             }}
             zdep += dep_inc;
-            if (NIC_CIRRUS != 2) {{
-                if (lo2_dc && (t_tmp < p_cthomi)) {{
-                    float post_q = q_tmp - dep_inc;
-                    float scrit_koop = 2.349f - t_tmp / 259.0f;
-                    zdep += max(post_q - scrit_koop * qsat_tmp, 0.0f);
-                }}
-            }}
             if ((!lo2_dc) && ll2_dc) {{
                 zcnd += ztmp1_dc;
             }}
@@ -1181,13 +1081,7 @@ def _get_2m_kernel(
             float icnc_u = icnc_sedi;
             bool ll1_ic = cloud_flag && (zxib > p_cqtmin);
             if (ll1_ic && (icnc_u <= p_icemin)) {{
-                if (NIC_CIRRUS == 1) {{
-                    float r_sc = max(zrid_k * 1.0e6f, p_cir_rmin * 1.0e6f);
-                    float pref = (0.75f / (PI_F64 * p_rhoice)) * rho_k * zxib * 1.0e18f;
-                    icnc_u = min(pref / (r_sc * r_sc * r_sc), p_icemax);
-                }} else if (NIC_CIRRUS == 2) {{
-                    icnc_u = min(cirrus_pnicex_k, cirrus_avail_k);
-                }}
+                icnc_u = min(cirrus_pnicex_k, cirrus_avail_k);
             }}
             icnc_u = ll1_ic ? max(icnc_u, p_icemin) : p_cqtmin;
 
@@ -1211,80 +1105,46 @@ def _get_2m_kernel(
                 && cloud_flag;
             float icnc_het = icnc_f;
             float cdnc_h = cdnc_f;
-            if (FRZ_MODE != 2) {{
-                if (ll_mxfrz) {{
-                    float fdusol_k, fduai_k, fduci_k, fbcsol_k, fbcins_k, rwki_k, rwai_k, rwci_k;
-                    if (FRZ_MODE == 0) {{
-                        {frz0_src}
-                    }} else {{
-                        fdusol_k = p_ccn_fdusol;
-                        fduai_k = p_ccn_fduai;
-                        fduci_k = p_ccn_fduci;
-                        fbcsol_k = p_ccn_fbcsol;
-                        fbcins_k = p_ccn_fbcins;
-                        rwki_k = p_ccn_rwki;
-                        rwai_k = p_ccn_rwai;
-                        rwci_k = p_ccn_rwci;
-                    }}
-                    float dt_het = ztp1tmp - p_tmelt;
-                    float zetaair = 1.0e-5f * (1.718f + 0.0049f * dt_het - 1.2e-5f * dt_het * dt_het);
-                    auto diff_fn = [&](float rw) -> float {{
-                        if (!(rw >= ECHAM_EPS_F32)) return 0.0f;
-                        float r = rw + ECHAM_EPS_F32;
-                        float slip = 1.0f + (1.26f * 6.6e-8f / r) * (c_p0s1 / p_k) * (ztp1tmp / p_tmelt);
-                        return c_ak * ztp1tmp * slip / (6.0f * PI_F64 * zetaair * r);
-                    }};
-                    float d_ai = diff_fn(rwai_k);
-                    float d_ci = diff_fn(rwci_k);
-                    bool liq_ok = (zxlb > 0.0f) && (cdnc_f > 0.0f);
-                    float raw_num = 0.75f * zxlb * rho_k;
-                    float den_rad = PI_F64 * c_rhow * max(cdnc_f, p_epsec);
-                    float zradl = safe_cbrt_quotient_f32(raw_num, den_rad, liq_ok && (raw_num != 0.0f));
-                    float zf1 = 4.0f * PI_F64 * zradl * cdnc_f * inv_rho_k;
-                    float zfrzcntdu = clamp(-(0.1014f * dt_het + 0.3277f), 0.0f, 1.0f);
-                    float kern = ((zxlb / cdnc_f) * rho_k * zf1
-                                  * (zfrzcntdu * (d_ai * fduai_k + d_ci * fduci_k))
-                                  * (cdnc_f + icnc_f));
-                    float zfrzcnt = zxlb * neg_expm1_neg_f32(kern / max(zxlb, p_cqtmin) * dt);
+            if (ll_mxfrz) {{
+                float fdusol_k, fduai_k, fduci_k, fbcsol_k, fbcins_k, rwki_k, rwai_k, rwci_k;
+                {frz0_src}
+                float dt_het = ztp1tmp - p_tmelt;
+                float zetaair = 1.0e-5f * (1.718f + 0.0049f * dt_het - 1.2e-5f * dt_het * dt_het);
+                auto diff_fn = [&](float rw) -> float {{
+                    if (!(rw >= ECHAM_EPS_F32)) return 0.0f;
+                    float r = rw + ECHAM_EPS_F32;
+                    float slip = 1.0f + (1.26f * 6.6e-8f / r) * (c_p0s1 / p_k) * (ztp1tmp / p_tmelt);
+                    return c_ak * ztp1tmp * slip / (6.0f * PI_F64 * zetaair * r);
+                }};
+                float d_ai = diff_fn(rwai_k);
+                float d_ci = diff_fn(rwci_k);
+                bool liq_ok = (zxlb > 0.0f) && (cdnc_f > 0.0f);
+                float raw_num = 0.75f * zxlb * rho_k;
+                float den_rad = PI_F64 * c_rhow * max(cdnc_f, p_epsec);
+                float zradl = safe_cbrt_quotient_f32(raw_num, den_rad, liq_ok && (raw_num != 0.0f));
+                float zf1 = 4.0f * PI_F64 * zradl * cdnc_f * inv_rho_k;
+                float zfrzcntdu = clamp(-(0.1014f * dt_het + 0.3277f), 0.0f, 1.0f);
+                float kern = ((zxlb / cdnc_f) * rho_k * zf1
+                              * (zfrzcntdu * (d_ai * fduai_k + d_ci * fduci_k))
+                              * (cdnc_f + icnc_f));
+                float zfrzcnt = zxlb * neg_expm1_neg_f32(kern / max(zxlb, p_cqtmin) * dt);
 
-                    float znaimm = p_imm_du * fdusol_k + p_imm_bc * fbcsol_k;
-                    float sq_tke = (tke_k > 0.0f) ? sqrt(tke_k) : 0.0f;
-                    float zomega = vervel_k - p_ftke * sq_tke * rho_k * p_grav;
-                    float ztte = (zomega / c_cpd) * inv_rho_k;
-                    float rate_imm = -znaimm * (rho_k / c_rhow) * exp(p_tmelt - ztp1tmp) * min(ztte, 0.0f);
-                    float zfrzimm = zxlb * neg_expm1_neg_f32(rate_imm * (zxlb / cdnc_f) * dt);
+                float znaimm = p_imm_du * fdusol_k + p_imm_bc * fbcsol_k;
+                float sq_tke = (tke_k > 0.0f) ? sqrt(tke_k) : 0.0f;
+                float zomega = vervel_k - p_ftke * sq_tke * rho_k * p_grav;
+                float ztte = (zomega / c_cpd) * inv_rho_k;
+                float rate_imm = -znaimm * (rho_k / c_rhow) * exp(p_tmelt - ztp1tmp) * min(ztte, 0.0f);
+                float zfrzimm = zxlb * neg_expm1_neg_f32(rate_imm * (zxlb / cdnc_f) * dt);
 
-                    float frl = max(0.0f, min(zfrzcnt + zfrzimm, zxlb));
-                    float frln_raw = max(cdnc_f * frl / (zxlb + ECHAM_EPS_F32), 0.0f);
-                    float frln = max(min(frln_raw, cdnc_f - cdnc_min_k), 0.0f);
-                    cdnc_h = max(cdnc_f - frln, p_cqtmin);
-                    icnc_het = max(icnc_f + frln, p_cqtmin);
-                    zxlb -= frl;
-                    zxib += frl;
-                    zfrl = frl * paclc;
-                }}
-            }} else {{
-                if (ll_mxfrz) {{
-                    {inp_ext_src}
-                    float demott_fl = 0.0f;
-                    if ((t_m1_k <= 264.0f) && (t_m1_k >= 238.0f) && (p_naer_crs > 0.0f)) {{
-                        float dT_dm = clamp(273.16f - t_m1_k, 0.0f, 35.0f);
-                        float exp_dm = 0.0264f * dT_dm + 0.0033f;
-                        float rho_stp = 101350.0f / (c_rd * 273.15f);
-                        demott_fl = 5.94e-5f * pow(dT_dm, 3.33f) * pow(p_naer_crs, exp_dm) * 1.0e3f * rho_k / rho_stp;
-                    }}
-                    float n_inp_k = max(inp_ext, demott_fl);
-                    float new_cryst = min(max(n_inp_k - icnc_f, 0.0f), cdnc_f);
-                    icnc_het = icnc_f + new_cryst;
-                    float md_drop = (cdnc_f > p_epsec) ? (zxlb * rho_k / max(cdnc_f, p_epsec)) : 0.0f;
-                    float frz_mass = min(new_cryst * md_drop * inv_rho_k, zxlb);
-                    zxib += frz_mass;
-                    zxlb -= frz_mass;
-                    cdnc_h = max(cdnc_f - new_cryst, p_cqtmin);
-                    zfrl += frz_mass * paclc;
-                }}
+                float frl = max(0.0f, min(zfrzcnt + zfrzimm, zxlb));
+                float frln_raw = max(cdnc_f * frl / (zxlb + ECHAM_EPS_F32), 0.0f);
+                float frln = max(min(frln_raw, cdnc_f - cdnc_min_k), 0.0f);
+                cdnc_h = max(cdnc_f - frln, p_cqtmin);
+                icnc_het = max(icnc_f + frln, p_cqtmin);
+                zxlb -= frl;
+                zxib += frl;
+                zfrl = frl * paclc;
             }}
-
             // WBF process.
             float zrice_wbf = eval_rvol_schumann(1000.0f * zxib * rho_k, icnc_het);
             float zvervmax_wbf = ((esw_k - esi_k) / max(esi_k, p_eps)) * icnc_het * zrice_wbf * eta_k;
@@ -1523,9 +1383,6 @@ def _get_2m_kernel(
             float preffi_k = 0.0f;
             if (ll_icecl_k) {{
                 float ireff = eval_eff_ice_um(1000.0f * zxib * rho_k, icnc_c);
-                if ((NIC_CIRRUS == 1) && (ztp1tmp < p_cthomi)) {{
-                    ireff = 83.8f * pow(1.0e3f * max(zxib, p_eps) * rho_k, 0.216f);
-                }}
                 preffi_k = clamp(ireff, p_ceffmin, p_ceffmax);
             }}
 
@@ -1608,15 +1465,11 @@ def _get_2m_kernel(
         ]
         out_names = ["out_3d", "out_2d", "live_3d"]
     else:
-        in_names = ["in_3d", "in_col", "params_f", "ncols_buf"]
-        out_names = ["out_3d", "out_2d"]
-        if mlx_split != 0:
-            in_names.extend(
-                ["x_cld", "p_cld", "cdncact_in", "ice_nuc_in", "diag_rho_in"]
-            )
-            out_names.append("live_3d")
+        in_names = ["in_3d", "in_col", "params_f", "ncols_buf", "x_cld",
+                    "p_cld", "cdncact_in", "ice_nuc_in", "diag_rho_in"]
+        out_names = ["out_3d", "out_2d", "live_3d"]
     kern = metal_kernel(
-        name=f"lohmann_2m_l{nlev}_c{nic_cirrus}_d{ldyn_cdnc_min}_f{frz_mode}_w{pub_wetdep}_m{mlx_split}",
+        name=f"lohmann_2m_l{nlev}_d{ldyn_cdnc_min}_w{pub_wetdep}_m{mlx_split}",
         input_names=in_names,
         output_names=out_names,
         header=_HEADER,
@@ -1626,148 +1479,55 @@ def _get_2m_kernel(
     return kern
 
 
+def _cdnc_expo_value(expo: Any) -> Any:
+    """Return the droplet-number exponent as jcm's autoconversion forms it.
+
+    jcm adds the parameter's departure from the literal ``-1.79`` (taken in
+    the parameter's own dtype) to that literal, so the default is the literal
+    exactly in every precision.
+    """
+    return _KK2000_CDNC_EXPO + (expo - jnp.asarray(_KK2000_CDNC_EXPO, expo.dtype))
+
+
 def pack_params_f(
     dt: Any, params: CloudParams2M, use_carry_val: Any = 0.0
 ) -> jnp.ndarray:
-    """Pack `dt`, `CloudParams2M`, live `jcm.constants`, and `use_carry` into `(78,)` float32."""
-    expo_dt = params.ccraut_cdnc_expo.dtype
-    cdnc_expo = -1.79 + (
-        params.ccraut_cdnc_expo - jnp.asarray(-1.79, expo_dt)
-    ).astype(jnp.float32)
-    return jnp.stack(
-        [
-            jnp.asarray(dt, jnp.float32),
-            jnp.asarray(params.tmelt, jnp.float32),
-            jnp.asarray(params.grav, jnp.float32),
-            jnp.asarray(params.cthomi, jnp.float32),
-            jnp.asarray(params.cn0s, jnp.float32),
-            jnp.asarray(params.crhoi, jnp.float32),
-            jnp.asarray(params.crhosno, jnp.float32),
-            jnp.asarray(params.ccsaut, jnp.float32),
-            jnp.asarray(params.ccraut, jnp.float32),
-            jnp.asarray(params.ceffmax, jnp.float32),
-            jnp.asarray(params.ceffmin, jnp.float32),
-            jnp.asarray(params.ccwmin, jnp.float32),
-            jnp.asarray(params.cqtmin, jnp.float32),
-            jnp.asarray(params.cvtfall, jnp.float32),
-            jnp.asarray(params.epsec, jnp.float32),
-            jnp.asarray(params.xsec, jnp.float32),
-            jnp.asarray(params.eps, jnp.float32),
-            jnp.asarray(params.d_epsilon, jnp.float32),
-            jnp.asarray(params.mi, jnp.float32),
-            jnp.asarray(params.ri_vol_mean_1, jnp.float32),
-            jnp.asarray(params.ri_vol_mean_2, jnp.float32),
-            jnp.asarray(params.alfased_1, jnp.float32),
-            jnp.asarray(params.alfased_2, jnp.float32),
-            jnp.asarray(params.alfased_3, jnp.float32),
-            jnp.asarray(params.betased_1, jnp.float32),
-            jnp.asarray(params.betased_2, jnp.float32),
-            jnp.asarray(params.betased_3, jnp.float32),
-            jnp.asarray(params.cdnc_min_upper, jnp.float32),
-            jnp.asarray(params.cdnc_min_lower, jnp.float32),
-            jnp.asarray(params.rcd_vol_max, jnp.float32),
-            jnp.asarray(params.cdnc_min_fixed, jnp.float32),
-            jnp.asarray(params.activation_smoothing, jnp.float32),
-            jnp.asarray(params.icemin, jnp.float32),
-            jnp.asarray(params.icemax, jnp.float32),
-            jnp.asarray(params.cirrus_min_ice_radius, jnp.float32),
-            jnp.asarray(params.mi0_rcp, jnp.float32),
-            jnp.asarray(params.fall, jnp.float32),
-            jnp.asarray(params.rhoice, jnp.float32),
-            jnp.asarray(params.conv_effr2mvr, jnp.float32),
-            jnp.asarray(params.clc_min, jnp.float32),
-            jnp.asarray(params.exm1_1, jnp.float32),
-            jnp.asarray(params.exp_1, jnp.float32),
-            jnp.asarray(cdnc_expo, jnp.float32),
-            jnp.asarray(params.fact_coll_eff, jnp.float32),
-            jnp.asarray(params.fact_tke, jnp.float32),
-            jnp.asarray(params.cauloc, jnp.float32),
-            jnp.asarray(params.clmin, jnp.float32),
-            jnp.asarray(params.clmax, jnp.float32),
-            jnp.asarray(params.fact_PK, jnp.float32),
-            jnp.asarray(params.pow_PK, jnp.float32),
-            jnp.asarray(params.pirho_rcp, jnp.float32),
-            jnp.asarray(params.cap, jnp.float32),
-            jnp.asarray(params.cons4, jnp.float32),
-            jnp.asarray(params.n_aer_coarse, jnp.float32),
-            jnp.asarray(params.immersion_coefficient_dust, jnp.float32),
-            jnp.asarray(params.immersion_coefficient_bc, jnp.float32),
-            jnp.asarray(params.ccnclim_fracdusol, jnp.float32),
-            jnp.asarray(params.ccnclim_fracduai, jnp.float32),
-            jnp.asarray(params.ccnclim_fracduci, jnp.float32),
-            jnp.asarray(params.ccnclim_fracbcsol, jnp.float32),
-            jnp.asarray(params.ccnclim_fracbcinsol, jnp.float32),
-            jnp.asarray(params.ccnclim_rwetki, jnp.float32),
-            jnp.asarray(params.ccnclim_rwetai, jnp.float32),
-            jnp.asarray(params.ccnclim_rwetci, jnp.float32),
-            jnp.float32(c.alhc),
-            jnp.float32(c.alhs),
-            jnp.float32(c.cpd),
-            jnp.float32(c.cpv),
-            jnp.float32(c.rd),
-            jnp.float32(c.rv),
-            jnp.float32(c.vtmpc1),
-            jnp.float32(c.tmelt),
-            jnp.float32(c.grav),
-            jnp.float32(c.rgrav),
-            jnp.float32(c.rhow),
-            jnp.float32(c.ak),
-            jnp.float32(c.p0s1_bg),
-            jnp.asarray(use_carry_val, jnp.float32),
-        ],
-        axis=0,
-    )
+    """Pack ``dt``, the scheme parameters, live ``jcm.constants`` and ``use_carry``.
+
+    The result is a float32 vector in the order ``_PARAMETERS`` then
+    ``_CONSTANTS`` follow ``dt``, with ``use_carry`` last. It can be built
+    inside a jitted function.
+    """
+    values = [jnp.asarray(dt, jnp.float32)]
+    for _, field in _PARAMETERS:
+        value = getattr(params, field)
+        if field == "ccraut_cdnc_expo":
+            value = _cdnc_expo_value(value)
+        values.append(jnp.asarray(value, jnp.float32))
+    values.extend(jnp.float32(getattr(c, field)) for _, field in _CONSTANTS)
+    values.append(jnp.asarray(use_carry_val, jnp.float32))
+    return jnp.stack(values, axis=0)
 
 
-def resolve_frz_mode(freezing_aerosol: Any, params: CloudParams2M) -> int:
-    """Return `0` for explicit JAM freezing aerosol, `1` for LCCNCLIM, `2` for DEMOTT."""
-    if freezing_aerosol is not None:
-        return 0
-    if params.aerosol_free_freezing == AerosolFreeFreezing.LCCNCLIM:
-        return 1
-    return 2
+def parameter_leaves(params: CloudParams2M) -> tuple[Any, ...]:
+    """Return the objects :func:`pack_params_f_mlx` reads, to tell when they change."""
+    return (*(getattr(params, field) for _, field in _PARAMETERS),
+            c.physical_constants)
 
 
-def run_lohmann_2m_metal(
-    in_3d: Any,
-    in_col: Any,
-    params_f: Any,
-    *,
-    nic_cirrus: int,
-    ldyn_cdnc_min: bool,
-    frz_mode: int,
-    publish_wetdep_hydro: bool,
-):
-    """Execute the fused Lohmann 2M column sweep on Metal."""
-    _, nlev, ncols = in_3d.shape
-    n_out3d = 23 if publish_wetdep_hydro else 20
-    kern = _get_2m_kernel(
-        int(nlev),
-        int(nic_cirrus),
-        1 if ldyn_cdnc_min else 0,
-        int(frz_mode),
-        1 if publish_wetdep_hydro else 0,
-    )
-    in_3d_mx = _as_f32_mx(in_3d)
-    in_col_mx = _as_f32_mx(in_col)
-    params_mx = _as_f32_mx(params_f)
-    ncols_mx = mx.array(np.array([ncols], dtype=np.int32))
-
-    tg = 64 if ncols >= 64 else 32
-    grid_x = ((ncols + tg - 1) // tg) * tg
-    out_3d_mx, out_2d_mx = kern(
-        inputs=[in_3d_mx, in_col_mx, params_mx, ncols_mx],
-        grid=(grid_x, 1, 1),
-        threadgroup=(tg, 1, 1),
-        output_shapes=[(n_out3d, nlev, ncols), (8, ncols)],
-        output_dtypes=[mx.float32, mx.float32],
-    )
-    mx.eval(out_3d_mx, out_2d_mx)
-    mps_dev = runtime.device()
-    return (
-        jax.device_put(np.array(out_3d_mx, copy=False), mps_dev),
-        jax.device_put(np.array(out_2d_mx, copy=False), mps_dev),
-    )
+def pack_params_f_mlx(dt_f: float, params: CloudParams2M, use_carry: bool):
+    """Return what :func:`pack_params_f` returns, as an evaluated GPU array."""
+    values = [float(dt_f)]
+    for _, field in _PARAMETERS:
+        value = getattr(params, field)
+        if field == "ccraut_cdnc_expo":
+            value = _cdnc_expo_value(jnp.asarray(value))
+        values.append(float(np.asarray(value)))
+    values.extend(float(getattr(c, field)) for _, field in _CONSTANTS)
+    values.append(1.0 if use_carry else 0.0)
+    packed = mx.array(values, dtype=mx.float32)
+    mx.eval(packed)
+    return packed
 
 
 def run_lohmann_2m_mlx(
@@ -1780,19 +1540,15 @@ def run_lohmann_2m_mlx(
     cdncact_mx: Any,
     ice_nuc_mx: Any,
     diag_rho_mx: Any,
-    nic_cirrus: int,
     ldyn_cdnc_min: bool,
-    frz_mode: int,
     publish_wetdep_hydro: bool,
 ):
-    """Execute Lohmann 2M column sweep on MLX-resident cloud/aerosol inputs."""
+    """Launch the kernel on a packed ``in_3d`` stack plus GPU-resident fields."""
     _, nlev, ncols = in_3d_jax.shape
     n_out3d = 25 if publish_wetdep_hydro else 20
     kern = _get_2m_kernel(
         int(nlev),
-        int(nic_cirrus),
         1 if ldyn_cdnc_min else 0,
-        int(frz_mode),
         1 if publish_wetdep_hydro else 0,
         1,
     )
@@ -1827,178 +1583,6 @@ def run_lohmann_2m_mlx(
     return out_3d_mx, out_2d_mx, live_3d_mx
 
 
-def _scalar_float(x: Any) -> float:
-    if isinstance(x, (bool, int, float, np.number, np.bool_)):
-        return float(x)
-    return float(np.asarray(x))
-
-
-_CLD2M_PARAMS_MX_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any]] = {}
-
-
-def pack_params_f_mlx(dt_f: float, params: CloudParams2M, use_carry: bool):
-    """Pack `dt`, `CloudParams2M`, live `jcm.constants`, and `use_carry` into MLX."""
-    dt_val = float(dt_f)
-    uc_flag = bool(use_carry)
-    raw_refs = (
-        params.tmelt,
-        params.grav,
-        params.cthomi,
-        params.cn0s,
-        params.crhoi,
-        params.crhosno,
-        params.ccsaut,
-        params.ccraut,
-        params.ceffmax,
-        params.ceffmin,
-        params.ccwmin,
-        params.cqtmin,
-        params.cvtfall,
-        params.epsec,
-        params.xsec,
-        params.eps,
-        params.d_epsilon,
-        params.mi,
-        params.ri_vol_mean_1,
-        params.ri_vol_mean_2,
-        params.alfased_1,
-        params.alfased_2,
-        params.alfased_3,
-        params.betased_1,
-        params.betased_2,
-        params.betased_3,
-        params.cdnc_min_upper,
-        params.cdnc_min_lower,
-        params.rcd_vol_max,
-        params.cdnc_min_fixed,
-        params.activation_smoothing,
-        params.icemin,
-        params.icemax,
-        params.cirrus_min_ice_radius,
-        params.mi0_rcp,
-        params.fall,
-        params.rhoice,
-        params.conv_effr2mvr,
-        params.clc_min,
-        params.exm1_1,
-        params.exp_1,
-        params.ccraut_cdnc_expo,
-        params.fact_coll_eff,
-        params.fact_tke,
-        params.cauloc,
-        params.clmin,
-        params.clmax,
-        params.fact_PK,
-        params.pow_PK,
-        params.pirho_rcp,
-        params.cap,
-        params.cons4,
-        params.n_aer_coarse,
-        params.immersion_coefficient_dust,
-        params.immersion_coefficient_bc,
-        params.ccnclim_fracdusol,
-        params.ccnclim_fracduai,
-        params.ccnclim_fracduci,
-        params.ccnclim_fracbcsol,
-        params.ccnclim_fracbcinsol,
-        params.ccnclim_rwetki,
-        params.ccnclim_rwetai,
-        params.ccnclim_rwetci,
-        c.physical_constants,
-    )
-    key = (dt_val, uc_flag, *(id(v) for v in raw_refs))
-    cached = _CLD2M_PARAMS_MX_CACHE.get(key)
-    if cached is not None and all(a is b for a, b in zip(cached[0], raw_refs)):
-        return cached[1]
-    cdnc_expo = -1.79 + (_scalar_float(params.ccraut_cdnc_expo) - (-1.79))
-    vals = [
-        dt_val,
-        _scalar_float(params.tmelt),
-        _scalar_float(params.grav),
-        _scalar_float(params.cthomi),
-        _scalar_float(params.cn0s),
-        _scalar_float(params.crhoi),
-        _scalar_float(params.crhosno),
-        _scalar_float(params.ccsaut),
-        _scalar_float(params.ccraut),
-        _scalar_float(params.ceffmax),
-        _scalar_float(params.ceffmin),
-        _scalar_float(params.ccwmin),
-        _scalar_float(params.cqtmin),
-        _scalar_float(params.cvtfall),
-        _scalar_float(params.epsec),
-        _scalar_float(params.xsec),
-        _scalar_float(params.eps),
-        _scalar_float(params.d_epsilon),
-        _scalar_float(params.mi),
-        _scalar_float(params.ri_vol_mean_1),
-        _scalar_float(params.ri_vol_mean_2),
-        _scalar_float(params.alfased_1),
-        _scalar_float(params.alfased_2),
-        _scalar_float(params.alfased_3),
-        _scalar_float(params.betased_1),
-        _scalar_float(params.betased_2),
-        _scalar_float(params.betased_3),
-        _scalar_float(params.cdnc_min_upper),
-        _scalar_float(params.cdnc_min_lower),
-        _scalar_float(params.rcd_vol_max),
-        _scalar_float(params.cdnc_min_fixed),
-        _scalar_float(params.activation_smoothing),
-        _scalar_float(params.icemin),
-        _scalar_float(params.icemax),
-        _scalar_float(params.cirrus_min_ice_radius),
-        _scalar_float(params.mi0_rcp),
-        _scalar_float(params.fall),
-        _scalar_float(params.rhoice),
-        _scalar_float(params.conv_effr2mvr),
-        _scalar_float(params.clc_min),
-        _scalar_float(params.exm1_1),
-        _scalar_float(params.exp_1),
-        float(cdnc_expo),
-        _scalar_float(params.fact_coll_eff),
-        _scalar_float(params.fact_tke),
-        _scalar_float(params.cauloc),
-        _scalar_float(params.clmin),
-        _scalar_float(params.clmax),
-        _scalar_float(params.fact_PK),
-        _scalar_float(params.pow_PK),
-        _scalar_float(params.pirho_rcp),
-        _scalar_float(params.cap),
-        _scalar_float(params.cons4),
-        _scalar_float(params.n_aer_coarse),
-        _scalar_float(params.immersion_coefficient_dust),
-        _scalar_float(params.immersion_coefficient_bc),
-        _scalar_float(params.ccnclim_fracdusol),
-        _scalar_float(params.ccnclim_fracduai),
-        _scalar_float(params.ccnclim_fracduci),
-        _scalar_float(params.ccnclim_fracbcsol),
-        _scalar_float(params.ccnclim_fracbcinsol),
-        _scalar_float(params.ccnclim_rwetki),
-        _scalar_float(params.ccnclim_rwetai),
-        _scalar_float(params.ccnclim_rwetci),
-        float(c.alhc),
-        float(c.alhs),
-        float(c.cpd),
-        float(c.cpv),
-        float(c.rd),
-        float(c.rv),
-        float(c.vtmpc1),
-        float(c.tmelt),
-        float(c.grav),
-        float(c.rgrav),
-        float(c.rhow),
-        float(c.ak),
-        float(c.p0s1_bg),
-        1.0 if uc_flag else 0.0,
-    ]
-    arr_mx = mx.array(vals, dtype=mx.float32)
-    mx.eval(arr_mx)
-    if len(_CLD2M_PARAMS_MX_CACHE) >= 8:
-        _CLD2M_PARAMS_MX_CACHE.clear()
-    _CLD2M_PARAMS_MX_CACHE[key] = (raw_refs, arr_mx)
-    return arr_mx
-
-
 def run_lohmann_2m_direct_mlx(
     *,
     tp_mx: Any,
@@ -2020,32 +1604,25 @@ def run_lohmann_2m_direct_mlx(
     acc_tr_mx: Any,
     cdncact_mx: Any,
     ice_nuc_mx: Any,
-    dt_f: float,
-    params: CloudParams2M,
-    use_carry: bool,
+    params_mx: Any,
     cld_indices: tuple[int, int, int, int],
     sync_positions: tuple[int, int, int, int, int],
     has_conv: bool,
     has_inv: bool,
     inv_range: tuple[int, int] | None,
-    nic_cirrus: int,
     ldyn_cdnc_min: bool,
-    frz_mode: int,
     publish_wetdep_hydro: bool,
     pend_qci_mx: Any = None,
 ):
-    """Execute Lohmann 2M sweep directly on MLX-resident arrays (`0` `in_3d` stack)."""
+    """Launch the kernel directly on the fields the other kernels left on the GPU."""
     nlev, ncols = (int(d) for d in q_mx.shape)
     n_out3d = 25 if publish_wetdep_hydro else 20
     kern = _get_2m_kernel(
         nlev,
-        int(nic_cirrus),
         1 if ldyn_cdnc_min else 0,
-        int(frz_mode),
         1 if publish_wetdep_hydro else 0,
         2,
     )
-    params_mx = pack_params_f_mlx(dt_f, params, use_carry)
     jbmin, jbmax = inv_range if inv_range is not None else (0, -1)
     has_inv_eff = 1 if (has_inv and inv_range is not None) else 0
     has_pend = 1 if pend_qci_mx is not None else 0

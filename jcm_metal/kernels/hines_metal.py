@@ -1,31 +1,22 @@
-"""Coalesced Apple Silicon Metal kernel for Hines (1997) non-orographic GWD.
+"""Apple Silicon Metal kernel for Hines (1997) non-orographic gravity-wave drag.
 
-Executes one GPU thread per atmospheric column (`ncols`), fusing the
-Brunt-Vaisala profile and log-sigma smoother, 8-azimuth wind projection,
-upward Doppler-spread cutoff-wavenumber sweep, multi-pass 1-2-1 vertical
-smoother, momentum-flux divergence, and wave-dissipation heating in a single
-Metal dispatch without `(ncols, nlev)` transposes or `unroll=47` XLA scans.
-
-Used only for concrete `float32` forward execution on `mps`; traced calls
-(`jax.jit`, `jax.grad`, `jax.vmap`) and non-Metal backends execute pure JAX.
+One GPU thread per atmospheric column fuses the Brunt-Vaisala profile and
+log-sigma smoother, the 8-azimuth wind projection, the upward Doppler-spread
+cutoff-wavenumber sweep, the multi-pass 1-2-1 vertical smoother, the
+momentum-flux divergence and the wave-dissipation heating in one dispatch.
+The mirror that feeds it is in :mod:`jcm_metal.kernels.hines`.
 """
+
 
 from __future__ import annotations
 
 from typing import Any
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 
-from jcm import constants as _c
-from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
-
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
 _HINES_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
-_HINES_POST_CACHE: dict[int, Any] = {}
 
 _HINES_HEADER = r"""
 #include <metal_stdlib>
@@ -96,7 +87,7 @@ inline float hines_integral_slope1_f32(
     bool use_taylor = (fabs(qm) < 0.01f) || (fabs(q_a) < 1.0f);
     float integral;
     if (use_taylor) {
-        if (fabs(q_a) < 1.0e-30f) {
+        if (fabs(q_a) < @ZERO_Q@) {
             integral = 0.5f * (m_a * m_a - m_min * m_min);
         } else {
             const float ONE_THIRD = 1.0f / 3.0f;
@@ -111,32 +102,12 @@ inline float hines_integral_slope1_f32(
     }
     return max(integral, 0.0f);
 }
-"""
+""".replace(
+    "@ZERO_Q@",
+    # Below this |q| the series' 1/q^2 overflows in float32, so the q -> 0
+    # limit is taken, as in jcm's ``_hines_integral_slope1``.
+    f"{float(np.sqrt(np.finfo(np.float32).tiny))!r}f")
 
-
-
-def can_use_hines_metal(
-    state: Any,
-    diagnostics: dict,
-    params: Any,
-    launch_level: int,
-) -> bool:
-    """Return True when concrete float32 Metal Hines execution is applicable."""
-        t = state.temperature
-    if (
-        isinstance(t, jax.core.Tracer)
-        or t.dtype != jnp.float32
-        or t.ndim != 2
-    ):
-        return False
-    nlev = int(t.shape[0])
-    launch_idx = nlev - int(launch_level) - 1
-    if launch_idx <= 0 or launch_idx >= nlev - 1 or nlev > 128:
-        return False
-    # Every input the Metal path reads must be concrete, so the whole input
-    # tree is checked rather than a list of the fields read today: a
-    # traced field the list missed would reach the kernel's host copy.
-    return not has_tracer(state, diagnostics, params)
 
 
 def _get_hines_kernel(nlev: int, launch_idx: int, smoothing_passes: int):
@@ -455,19 +426,6 @@ def _get_hines_kernel(nlev: int, launch_idx: int, smoothing_passes: int):
     return kern
 
 
-def _get_hines_add3_jit():
-    fn = _HINES_POST_CACHE.get(1)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _add3(acc_u, acc_v, acc_t, d3):
-        return acc_u + d3[0], acc_v + d3[1], acc_t + d3[2]
-
-    _HINES_POST_CACHE[1] = _add3
-    return _add3
-
-
 def _as_f32_mx(x: Any):
     if isinstance(x, mx.array):
         return x if x.dtype == mx.float32 else x.astype(mx.float32)
@@ -479,17 +437,13 @@ def _as_f32_mx(x: Any):
     return mx.array(arr)
 
 
-def _scalar_float(x: Any) -> float:
-    if isinstance(x, (bool, int, float, np.number, np.bool_)):
-        return float(x)
-    return float(np.asarray(x))
+def pack_params(params: Any, constants: Any) -> Any:
+    """Return the kernel's ``(12,)`` float32 parameter vector.
 
-
-_HINES_PARAMS_MX_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any]] = {}
-
-
-def _get_hines_params_mx(params: Any):
-    raw_refs = (
+    Takes the scheme's parameters and ``jcm.constants`` as they are now, so a
+    changed value reaches the kernel.
+    """
+    values = [
         params.rms_launch_wind,
         params.typical_horizontal_wavenumber,
         params.min_vertical_wavenumber,
@@ -499,34 +453,13 @@ def _get_hines_params_mx(params: Any):
         params.mol_diffusion_factor,
         params.heating_efficiency,
         params.smoothing_coeff,
-        _c.physical_constants,
-    )
-    key = tuple(id(v) for v in raw_refs)
-    cached = _HINES_PARAMS_MX_CACHE.get(key)
-    if cached is not None and all(a is b for a, b in zip(cached[0], raw_refs)):
-        return cached[1]
-    arr_mx = mx.array(
-        [
-            _scalar_float(params.rms_launch_wind),
-            _scalar_float(params.typical_horizontal_wavenumber),
-            _scalar_float(params.min_vertical_wavenumber),
-            _scalar_float(params.compute_heating),
-            _scalar_float(params.wave_amplitude_factor),
-            _scalar_float(params.spectrum_width_factor),
-            _scalar_float(params.mol_diffusion_factor),
-            _scalar_float(params.heating_efficiency),
-            _scalar_float(params.smoothing_coeff),
-            float(_c.rd),
-            float(_c.cpd),
-            float(_c.grav),
-        ],
-        dtype=mx.float32,
-    )
-    mx.eval(arr_mx)
-    if len(_HINES_PARAMS_MX_CACHE) >= 8:
-        _HINES_PARAMS_MX_CACHE.clear()
-    _HINES_PARAMS_MX_CACHE[key] = (raw_refs, arr_mx)
-    return arr_mx
+        constants.rd,
+        constants.cpd,
+        constants.grav,
+    ]
+    packed = mx.array([float(np.asarray(v)) for v in values], dtype=mx.float32)
+    mx.eval(packed)
+    return packed
 
 
 def run_hines_mlx(
@@ -537,16 +470,19 @@ def run_hines_mlx(
     temp_mx: Any,
     u_mx: Any,
     v_mx: Any,
-    params: Any,
+    params_mx: Any,
     launch_level: int,
     smoothing_passes: int = 5,
 ) -> tuple[Any, Any, Any]:
-    """Launch Hines GWD Metal kernel on MLX-resident arrays (no mid-step eval)."""
+    """Launch the kernel on GPU arrays and return ``(du, dv, dT)`` unevaluated.
+
+    ``params_mx`` is the packed ``(12,)`` parameter vector, in the order the
+    kernel reads it (see :func:`pack_params`).
+    """
     nlev, ncols = (int(d) for d in temp_mx.shape)
     launch_idx = nlev - int(launch_level) - 1
     n_top = launch_idx + 1
     ncols_mx = mx.array([ncols], dtype=mx.int32)
-    params_mx = _get_hines_params_mx(params)
     kern = _get_hines_kernel(nlev, launch_idx, smoothing_passes)
     gx = ((ncols + 63) // 64) * 64
     du_mx, dv_mx, dt_mx, _ = kern(
@@ -571,35 +507,3 @@ def run_hines_mlx(
         output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
     )
     return du_mx, dv_mx, dt_mx
-
-
-def run_hines_metal_arrays(
-    *,
-    pressure_full: jax.Array,
-    pressure_half: jax.Array,
-    air_density: jax.Array,
-    temperature: jax.Array,
-    u_wind: jax.Array,
-    v_wind: jax.Array,
-    params: Any,
-    launch_level: int,
-    smoothing_passes: int = 5,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Run Hines GWD on `(nlev, ncols)` float32 arrays and return `(du, dv, dT)`."""
-    du_mx, dv_mx, dt_mx = run_hines_mlx(
-        p_full_mx=_as_f32_mx(pressure_full),
-        p_half_mx=_as_f32_mx(pressure_half),
-        rho_mx=_as_f32_mx(air_density),
-        temp_mx=_as_f32_mx(temperature),
-        u_mx=_as_f32_mx(u_wind),
-        v_mx=_as_f32_mx(v_wind),
-        params=params,
-        launch_level=launch_level,
-        smoothing_passes=smoothing_passes,
-    )
-    mx.eval(du_mx, dv_mx, dt_mx)
-    return (
-        jax.device_put(np.array(du_mx, copy=False)),
-        jax.device_put(np.array(dv_mx, copy=False)),
-        jax.device_put(np.array(dt_mx, copy=False)),
-    )

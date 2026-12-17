@@ -1,30 +1,24 @@
-"""Coalesced Apple Silicon Metal kernel for Lott & Miller (1997) SSO drag.
+"""Apple Silicon Metal kernel for Lott & Miller (1997) sub-grid orographic drag.
 
-Executes one GPU thread per atmospheric column (`ncols`), fast-exiting on
-inactive ocean/flat columns (`>75%` of Earth's surface) and fusing `_orosetup`,
-`_gwstress`, `_gwprofil`, `_orodrag`, and `_energy_conserving_cap` in a single
-Metal dispatch without `(ncols, nlev)` transposes or `unroll=47` XLA scans.
-
-Used only for concrete `float32` forward execution on `mps`; traced calls
-(`jax.jit`, `jax.grad`, `jax.vmap`) and non-Metal backends execute pure JAX.
+One GPU thread per atmospheric column. Columns with no sub-grid orography
+exit at once; the others run the low-level flow set-up, the surface stress,
+the stress profile with wave breaking, the wave and blocked-flow drag and the
+energy-conserving cap in one dispatch. The mirror that feeds it is in
+:mod:`jcm_metal.kernels.sso`.
 """
+
 
 from __future__ import annotations
 
 from typing import Any
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 
-from jcm import constants as _c
-from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
+from jcm.physics.gravity_waves.sso import lott_miller as _jcm_sso
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
-_SSO_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
-_SSO_POST_CACHE: dict[int, Any] = {}
+_SSO_KERNEL_CACHE: dict[tuple, Any] = {}
 
 _SSO_HEADER = r"""
 #include <metal_stdlib>
@@ -40,93 +34,62 @@ inline float safe_denom_f32(float x, float floor_val) {
 
 
 
-def can_use_sso_metal(
-    temperature: Any,
-    u_wind: Any,
-    v_wind: Any,
-    pressure_full: Any,
-    pressure_half: Any,
-    height_full: Any,
-    terrain: Any,
-    params: Any,
-    dt: Any,
-) -> bool:
-    """Return True when concrete float32 Metal SSO execution is applicable."""
-        if (
-        isinstance(temperature, jax.core.Tracer)
-        or temperature.dtype != jnp.float32
-        or temperature.ndim != 2
-    ):
-        return False
-    nlev = int(temperature.shape[0])
-    if nlev < 4 or nlev > 128:
-        return False
-    return not has_tracer(
-        u_wind,
-        v_wind,
-        pressure_full,
-        pressure_half,
-        height_full,
-        terrain,
-        params,
-        dt,
-    )
+def scheme_constants() -> tuple[float, ...]:
+    """Return jcm's SSO thresholds as the kernel is built with them.
+
+    Order: critical Froude number, critical Richardson number, trapped-wave
+    fraction, floors on B-V frequency, anisotropy, low-level wind, orography
+    standard deviation and squared speed.
+    """
+    return tuple(float(v) for v in (
+        _jcm_sso._CRITICAL_FROUDE, _jcm_sso._CRITICAL_RICHARDSON,
+        _jcm_sso._TRAPPED_WAVE_FRAC, _jcm_sso._MIN_BV_FREQ,
+        _jcm_sso._MIN_ANISOTROPY, _jcm_sso._MIN_LOW_LEVEL_WIND,
+        _jcm_sso._MIN_OROG_STD, _jcm_sso._MIN_SPEED2))
 
 
 def _get_sso_kernel(
     nlev: int,
     nktopg: int,
     ntop: int = 1,
-    pack_d3: bool = False,
     has_prev: bool = False,
 ):
-    key = (nlev, nktopg, ntop, pack_d3, has_prev)
+    consts = scheme_constants()
+    key = (nlev, nktopg, ntop, has_prev, consts)
     kern = _SSO_KERNEL_CACHE.get(key)
     if kern is not None:
         return kern
 
     nlevp1 = nlev + 1
+    (crit_froude, crit_ri, trapped_frac, min_bv, min_aniso, min_wind,
+     min_std, min_speed2) = (f"{v!r}f" for v in consts)
     ilevh = nlev // 3
     ilevh_idx = ilevh - 1
     nktopg_m1 = nktopg - 1
     ntop_m1 = ntop - 1
 
-    if pack_d3:
-        if has_prev:
-            zero_store = """
-                d3_out[0 * ncell + ck] = prev_du[ck];
-                d3_out[1 * ncell + ck] = prev_dv[ck];
-                d3_out[2 * ncell + ck] = prev_dt[ck];
-            """
-            fin_store = """
-                d3_out[0 * ncell + ck] = prev_du[ck] + zdudt + (uk + zdu) * corr;
-                d3_out[1 * ncell + ck] = prev_dv[ck] + zdvdt + (vk + zdv) * corr;
-                d3_out[2 * ncell + ck] = prev_dt[ck] + (max(-gain, 0.0f) * inv_dt) * inv_cpd;
-            """
-        else:
-            zero_store = """
-                d3_out[0 * ncell + ck] = 0.0f;
-                d3_out[1 * ncell + ck] = 0.0f;
-                d3_out[2 * ncell + ck] = 0.0f;
-            """
-            fin_store = """
-                d3_out[0 * ncell + ck] = zdudt + (uk + zdu) * corr;
-                d3_out[1 * ncell + ck] = zdvdt + (vk + zdv) * corr;
-                d3_out[2 * ncell + ck] = (max(-gain, 0.0f) * inv_dt) * inv_cpd;
-            """
-        ncell_decl = "uint ncell = uint(NLEV) * ncols;"
-    else:
+    if has_prev:
         zero_store = """
-                du_out[ck] = 0.0f;
-                dv_out[ck] = 0.0f;
-                dt_out[ck] = 0.0f;
+            d3_out[0 * ncell + ck] = prev_du[ck];
+            d3_out[1 * ncell + ck] = prev_dv[ck];
+            d3_out[2 * ncell + ck] = prev_dt[ck];
         """
         fin_store = """
-                du_out[ck] = zdudt + (uk + zdu) * corr;
-                dv_out[ck] = zdvdt + (vk + zdv) * corr;
-                dt_out[ck] = (max(-gain, 0.0f) * inv_dt) * inv_cpd;
+            d3_out[0 * ncell + ck] = prev_du[ck] + zdudt + (uk + zdu) * corr;
+            d3_out[1 * ncell + ck] = prev_dv[ck] + zdvdt + (vk + zdv) * corr;
+            d3_out[2 * ncell + ck] = prev_dt[ck] + (max(-gain, 0.0f) * inv_dt) * inv_cpd;
         """
-        ncell_decl = ""
+    else:
+        zero_store = """
+            d3_out[0 * ncell + ck] = 0.0f;
+            d3_out[1 * ncell + ck] = 0.0f;
+            d3_out[2 * ncell + ck] = 0.0f;
+        """
+        fin_store = """
+            d3_out[0 * ncell + ck] = zdudt + (uk + zdu) * corr;
+            d3_out[1 * ncell + ck] = zdvdt + (vk + zdv) * corr;
+            d3_out[2 * ncell + ck] = (max(-gain, 0.0f) * inv_dt) * inv_cpd;
+        """
 
     # Coalesced workspace `(6, nlev + 1, ncols)`:
     #   slot 0: prho
@@ -142,14 +105,14 @@ def _get_sso_kernel(
         const int NKTOPG_M1 = {nktopg_m1};
         const int NTOP_M1 = {ntop_m1};
 
-        const float CRIT_FROUDE = 0.5f;
-        const float CRIT_RI = 0.25f;
-        const float TRAPPED_FRAC = 1.0f;
-        const float MIN_BV = 1.0e-4f;
-        const float MIN_ANISO = 1.0e-5f;
-        const float MIN_WIND = 0.10f;
-        const float MIN_STD = 1.0e-6f;
-        const float MIN_SPEED2 = 1.0e-18f;
+        const float CRIT_FROUDE = {crit_froude};
+        const float CRIT_RI = {crit_ri};
+        const float TRAPPED_FRAC = {trapped_frac};
+        const float MIN_BV = {min_bv};
+        const float MIN_ANISO = {min_aniso};
+        const float MIN_WIND = {min_wind};
+        const float MIN_STD = {min_std};
+        const float MIN_SPEED2 = {min_speed2};
         const float PI_F = 3.14159265358979323846f;
         const float DEG2RAD = PI_F / 180.0f;
         const float HALF_PI = 0.5f * PI_F;
@@ -157,7 +120,7 @@ def _get_sso_kernel(
         uint col = thread_position_in_grid.x;
         uint ncols = uint(ncols_arr[0]);
         if (col >= ncols) return;
-        {ncell_decl}
+        uint ncell = uint(NLEV) * ncols;
 
         float pmea = orog_in[0 * ncols + col];
         float pstd = orog_in[1 * ncols + col];
@@ -479,10 +442,10 @@ def _get_sso_kernel(
         "u_in",
         "v_in",
         "orog_in",
-    ] + (["prev_du", "prev_dv", "prev_dt"] if (pack_d3 and has_prev) else [])
-    out_names = ["d3_out", "ws"] if pack_d3 else ["du_out", "dv_out", "dt_out", "ws"]
+    ] + (["prev_du", "prev_dv", "prev_dt"] if has_prev else [])
+    out_names = ["d3_out", "ws"]
     kern = metal_kernel(
-        name=f"lott_miller_sso_l{nlev}_k{nktopg}_t{ntop}_d{int(pack_d3)}_p{int(has_prev)}",
+        name=f"lott_miller_sso_l{nlev}_k{nktopg}_t{ntop}_p{int(has_prev)}",
         input_names=in_names,
         output_names=out_names,
         header=_SSO_HEADER,
@@ -490,22 +453,6 @@ def _get_sso_kernel(
     )
     _SSO_KERNEL_CACHE[key] = kern
     return kern
-
-
-def _get_sso_add3_jit():
-    fn = _SSO_POST_CACHE.get(1)
-    if fn is not None:
-        return fn
-
-    @jax.jit
-    def _add3(acc_u, acc_v, acc_t, d3):
-        return acc_u + d3[0], acc_v + d3[1], acc_t + d3[2]
-
-    _SSO_POST_CACHE[1] = _add3
-    return _add3
-
-
-_SSO_OROG_CACHE: dict[tuple[int, ...], tuple[Any, Any]] = {}
 
 
 def _as_f32_mx(x: Any):
@@ -519,99 +466,55 @@ def _as_f32_mx(x: Any):
     return mx.array(arr)
 
 
-def _get_orog_mx(terrain: Any, ncols: int):
-    leaves = (
-        terrain.orog,
-        terrain.orostd,
-        terrain.orosig,
-        terrain.orogam,
-        terrain.orothe,
-        terrain.oropic,
-        terrain.oroval,
-    )
-    sig = tuple(id(x) for x in leaves) + (ncols,)
-    cached = _SSO_OROG_CACHE.get(sig)
-    if cached is not None and cached[0] == leaves:
-        return cached[1]
-    rows = [
-        np.array(x, copy=False).reshape(ncols).astype(np.float32, copy=False)
-        for x in leaves
-    ]
+def pack_orography(terrain: Any, ncols: int) -> Any:
+    """Return the seven sub-grid orography fields as a ``(7, ncols)`` GPU array."""
+    leaves = (terrain.orog, terrain.orostd, terrain.orosig, terrain.orogam,
+              terrain.orothe, terrain.oropic, terrain.oroval)
+    rows = [np.array(x, copy=False).reshape(ncols).astype(np.float32, copy=False)
+            for x in leaves]
     orog_mx = mx.array(np.stack(rows, axis=0))
     mx.eval(orog_mx)
-    if len(_SSO_OROG_CACHE) >= 8:
-        _SSO_OROG_CACHE.clear()
-    _SSO_OROG_CACHE[sig] = (leaves, orog_mx)
     return orog_mx
 
 
-def _scalar_float(x: Any) -> float:
-    if isinstance(x, (bool, int, float, np.number, np.bool_)):
-        return float(x)
-    return float(np.asarray(x))
+def pack_params(dt: float, params: Any, constants: Any) -> Any:
+    """Return the kernel's ``(8,)`` float32 parameter vector.
 
-
-_SSO_PARAMS_MX_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any]] = {}
-
-
-def _get_sso_params_mx(dt_f: float, params: Any):
-    dt_val = float(dt_f)
-    raw_refs = (
-        params.min_peak_minus_mean_elevation,
-        params.min_orog_std,
-        params.wave_drag_coeff,
-        params.blocked_flow_drag_coeff,
-        _c.physical_constants,
-    )
-    key = (dt_val, *(id(v) for v in raw_refs))
-    cached = _SSO_PARAMS_MX_CACHE.get(key)
-    if cached is not None and all(a is b for a, b in zip(cached[0], raw_refs)):
-        return cached[1]
-    arr_mx = mx.array(
-        [
-            dt_val,
-            _scalar_float(params.min_peak_minus_mean_elevation),
-            _scalar_float(params.min_orog_std),
-            _scalar_float(params.wave_drag_coeff),
-            _scalar_float(params.blocked_flow_drag_coeff),
-            float(_c.rd),
-            float(_c.cpd),
-            float(_c.grav),
-        ],
-        dtype=mx.float32,
-    )
-    mx.eval(arr_mx)
-    if len(_SSO_PARAMS_MX_CACHE) >= 8:
-        _SSO_PARAMS_MX_CACHE.clear()
-    _SSO_PARAMS_MX_CACHE[key] = (raw_refs, arr_mx)
-    return arr_mx
+    Takes the scheme's parameters and ``jcm.constants`` as they are now, so a
+    changed value reaches the kernel.
+    """
+    values = [dt, params.min_peak_minus_mean_elevation, params.min_orog_std,
+              params.wave_drag_coeff, params.blocked_flow_drag_coeff,
+              constants.rd, constants.cpd, constants.grav]
+    packed = mx.array([float(np.asarray(v)) for v in values], dtype=mx.float32)
+    mx.eval(packed)
+    return packed
 
 
 def run_sso_mlx(
     *,
-    dt_f: float,
+    params_mx: Any,
+    orog_mx: Any,
     p_full_mx: Any,
     p_half_mx: Any,
     h_full_mx: Any,
     temp_mx: Any,
     u_mx: Any,
     v_mx: Any,
-    terrain: Any,
-    params: Any,
     nktopg: int,
     ntop: int = 1,
     prev_d3_mx: tuple[Any, Any, Any] | None = None,
-    return_d3: bool = False,
 ) -> Any:
-    """Launch Lott-Miller SSO Metal kernel on MLX-resident arrays (no mid-step eval)."""
+    """Launch the kernel on GPU arrays and return the unevaluated tendencies.
+
+    The result is one ``(3, nlev, ncols)`` stack of u, v and T tendencies, to
+    which ``prev_d3_mx`` (a pending ``(du, dv, dT)`` from the Hines kernel) is
+    added inside the dispatch.
+    """
     nlev, ncols = (int(d) for d in temp_mx.shape)
     ncols_mx = mx.array([ncols], dtype=mx.int32)
-    params_mx = _get_sso_params_mx(dt_f, params)
-    orog_mx = _get_orog_mx(terrain, ncols)
     has_prev = prev_d3_mx is not None
-    kern = _get_sso_kernel(
-        nlev, int(nktopg), int(ntop), pack_d3=return_d3, has_prev=has_prev
-    )
+    kern = _get_sso_kernel(nlev, int(nktopg), int(ntop), has_prev=has_prev)
     gx = ((ncols + 63) // 64) * 64
     inputs = [
         ncols_mx,
@@ -624,64 +527,13 @@ def run_sso_mlx(
         _as_f32_mx(v_mx),
         orog_mx,
     ]
-    if return_d3:
-        if has_prev:
-            assert prev_d3_mx is not None
-            inputs.extend([prev_d3_mx[0], prev_d3_mx[1], prev_d3_mx[2]])
-        d3_mx, _ = kern(
-            inputs=inputs,
-            grid=(gx, 1, 1),
-            threadgroup=(64, 1, 1),
-            output_shapes=[(3, nlev, ncols), (6, nlev + 1, ncols)],
-            output_dtypes=[mx.float32, mx.float32],
-        )
-        return d3_mx
-    du_mx, dv_mx, dt_mx, _ = kern(
+    if has_prev:
+        inputs.extend(prev_d3_mx)
+    d3_mx, _ = kern(
         inputs=inputs,
         grid=(gx, 1, 1),
         threadgroup=(64, 1, 1),
-        output_shapes=[
-            (nlev, ncols),
-            (nlev, ncols),
-            (nlev, ncols),
-            (6, nlev + 1, ncols),
-        ],
-        output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
+        output_shapes=[(3, nlev, ncols), (6, nlev + 1, ncols)],
+        output_dtypes=[mx.float32, mx.float32],
     )
-    return du_mx, dv_mx, dt_mx
-
-
-def run_sso_metal_arrays(
-    *,
-    dt: Any,
-    pressure_full: jax.Array,
-    pressure_half: jax.Array,
-    height_full: jax.Array,
-    temperature: jax.Array,
-    u_wind: jax.Array,
-    v_wind: jax.Array,
-    terrain: Any,
-    params: Any,
-    nktopg: int,
-    ntop: int = 1,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Run Lott-Miller SSO drag on `(nlev, ncols)` float32 arrays."""
-    du_mx, dv_mx, dt_mx = run_sso_mlx(
-        dt_f=_scalar_float(dt),
-        p_full_mx=_as_f32_mx(pressure_full),
-        p_half_mx=_as_f32_mx(pressure_half),
-        h_full_mx=_as_f32_mx(height_full),
-        temp_mx=_as_f32_mx(temperature),
-        u_mx=_as_f32_mx(u_wind),
-        v_mx=_as_f32_mx(v_wind),
-        terrain=terrain,
-        params=params,
-        nktopg=nktopg,
-        ntop=ntop,
-    )
-    mx.eval(du_mx, dv_mx, dt_mx)
-    return (
-        jax.device_put(np.array(du_mx, copy=False)),
-        jax.device_put(np.array(dv_mx, copy=False)),
-        jax.device_put(np.array(dt_mx, copy=False)),
-    )
+    return d3_mx

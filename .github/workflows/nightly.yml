@@ -1,6 +1,6 @@
 # Follows jcm's development branch. Nothing to do if no fingerprint changed. If
-# some did and the kernels still agree with jcm, record the new code; if they do
-# not, open an issue with the comparison (or add to the one that is open).
+# some did, record the new code for the kernels that still agree with jcm, and open
+# an issue with the comparison (or add to the open one) about those that do not.
 name: nightly
 
 on:
@@ -39,18 +39,20 @@ jobs:
           echo "stale=$stale" >> "$GITHUB_OUTPUT"
       - id: parity
         if: steps.status.outputs.stale == 'true'
-        run: jcm-metal parity --write-lock | tee parity.txt
+        continue-on-error: true
         shell: bash -o pipefail {0}
+        run: jcm-metal parity --leave-one-out --write-lock | tee parity.txt
       - name: Record the jcm code the kernels agree with
         if: steps.status.outputs.stale == 'true'
         run: |
+          if git diff --quiet jcm_metal/reference.lock.json; then exit 0; fi
           echo "${{ steps.jcm.outputs.sha }}" > jcm-ref.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Lock: kernels agree with jcm ${{ steps.jcm.outputs.sha }}"
+          git commit -am "Lock: compared with jcm ${{ steps.jcm.outputs.sha }}"
           git push
       - name: Report kernels that no longer agree
-        if: failure() && steps.parity.conclusion == 'failure'
+        if: steps.parity.outcome == 'failure'
         run: |
           {
             echo "jcm \`${{ steps.jcm.outputs.sha }}\` changed code that kernels here copy, and they no longer agree. Until the kernels are updated these processes run as jcm's own code."

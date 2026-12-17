@@ -1,9 +1,11 @@
 """``jcm-metal``: compare the kernels with jcm and keep the lock file.
 
 ``parity``
-    Run every mirror (or those named) against jcm and print the worst fields.
-    With ``--write-lock``, record the jcm code each passing mirror was compared
-    with. Exits with an error if any fails.
+    Run every mirror (or those named) against jcm, alone and all together, and
+    print the fields that differ. ``--leave-one-out`` adds a round without each
+    mirror in turn, the state a model is in when jcm has outrun that one.
+    ``--write-lock`` records the jcm code each passing mirror was compared with.
+    Exits with an error if any round fails.
 ``parameters``
     Nudge every parameter of every mirrored term and list those the kernel does
     not follow. ``--write-lock`` pins them to their present values. Slow.
@@ -48,38 +50,51 @@ def parity(args: argparse.Namespace) -> int:
         print(f"no such mirror here: {sorted(unknown)}; there are "
               f"{sorted(reference.present)}")
         return 2
-    errors: dict[str, float] = {}
-    failed = []
-    # The last round has them all in use together, as a model run does.
-    rounds = [[name] for name in names] + ([names] if not args.only else [])
-    for group in rounds:
-        label = group[0] if len(group) == 1 else "all together"
-        try:
-            fields = reference.check(group)
-        except Exception as error:  # noqa: BLE001 - report it and go on
-            if args.verbose:
-                raise
-            print(f"ERROR {label}: {type(error).__name__}: {error}", flush=True)
-            failed.append(label)
-            continue
-        worst = fields[0].error if fields else 0.0
-        good = worst <= check.TOLERANCE
-        needs = sorted(reference.with_needs(group) - set(group))
-        print(f"{'ok   ' if good else 'DIFFERS'} {label}: worst relative rms "
-              f"{worst:.1e}" + (f" (with {', '.join(needs)})" if needs else ""),
-              flush=True)
-        if good:
-            errors[label] = worst
-        else:
-            failed.append(label)
-        for field in fields[:args.fields if not good or args.verbose else 0]:
-            print("       ", field)
-    if args.write_lock:
-        if "all together" in failed:
-            print("lock not written: the mirrors do not agree in combination")
-        else:
-            _write_lock(built, errors)
-    return 1 if failed else 0
+    errors = {}
+    for name in names:
+        error = _round(reference, name, {name}, args)
+        if error is not None:
+            errors[name] = error
+    # A mirror that differs, and those that need it, are left out of use, so the
+    # combinations to check are of the others.
+    failed = [name for name in names if name not in errors]
+    together = reference.without(*failed)
+    combinations = {} if args.only else {"all together": together}
+    if args.leave_one_out:
+        combinations |= {f"all but {name}": reference.without(*failed, name)
+                         for name in names if name in together}
+    broken = [label for label, group in combinations.items()
+              if _round(reference, label, group, args) is None]
+    if args.write_lock and broken:
+        print("lock not written: the mirrors do not agree in combination")
+    elif args.write_lock:
+        _write_lock(built, errors)
+    return 1 if failed or broken else 0
+
+
+def _round(reference, label: str, group: set[str], args) -> float | None:
+    """Check the mirrors ``group`` in use together and print the outcome.
+
+    Returns the worst field's error, or ``None`` if it is too large.
+    """
+    from jcm_metal.parity import check
+
+    try:
+        fields = reference.check(group)
+    except Exception as error:  # noqa: BLE001 - report it and go on
+        if args.verbose:
+            raise
+        print(f"ERROR   {label}: {type(error).__name__}: {error}", flush=True)
+        return None
+    worst = fields[0].error if fields else 0.0
+    good = worst <= check.TOLERANCE
+    needs = sorted(reference.with_needs(group) - group)
+    print(f"{'ok     ' if good else 'DIFFERS'} {label}: worst relative rms "
+          f"{worst:.1e}" + (f" (with {', '.join(needs)})" if needs else ""),
+          flush=True)
+    for field in fields[:args.fields if not good or args.verbose else 0]:
+        print("        ", field)
+    return worst if good else None
 
 
 def _write_lock(built, errors) -> None:
@@ -162,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="directory that keeps the spun-up test world")
         command.set_defaults(run=run)
     command = commands.choices["parity"]
+    command.add_argument("--leave-one-out", action="store_true")
     command.add_argument("--fields", type=int, default=12,
                          help="how many differing fields to print")
     command.add_argument("--verbose", action="store_true",

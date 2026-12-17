@@ -5,7 +5,8 @@ twice: by jcm, and by this package's staged loop with a single mirror in use
 (plus those it needs). Every tendency and every diagnostic must agree. Running the
 mirror inside the loop, rather than calling it by hand, means the hand-offs
 between kernels and JAX are checked with it, and that a new mirror gets its check
-by being registered.
+by being registered. The same step with every mirror in use is what a model run
+does, and with every mirror but one is what it does once jcm has outrun that one.
 
 A mirror that passes has its reference fingerprinted: a model step is traced with
 :func:`jcm_metal.mirror.fingerprint.watch` on, and the hashes of the functions
@@ -107,6 +108,15 @@ class Reference:
             wanted |= todo
             todo = {n for name in todo for n in self.present[name].needs} - wanted
         return wanted
+
+    def without(self, *names: str) -> set[str]:
+        """Return the mirrors left in use when ``names`` step aside."""
+        left = set(self.present) - set(names)
+        while True:
+            fewer = {n for n in left if set(self.present[n].needs) <= left}
+            if fewer == left:
+                return left
+            left = fewer
 
     def run(self, names: Iterable[str]) -> Any:
         """Run the staged step with the mirrors ``names`` and those they need."""

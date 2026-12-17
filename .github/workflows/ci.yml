@@ -36,4 +36,4 @@ jobs:
       - run: jcm-metal status
       - run: pytest -q -m "not slow"
       - run: pytest -q -m slow
-      - run: jcm-metal parity
+      - run: jcm-metal parity --leave-one-out
