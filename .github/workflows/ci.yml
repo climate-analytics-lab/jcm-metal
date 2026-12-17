@@ -33,7 +33,7 @@ jobs:
       - run: pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@$(cat jcm-ref.txt)"
       - run: pip install -e ".[test]"
       - run: ruff check .
-      - run: jcm-metal status
+      - run: jcm-metal status --settings
       - run: pytest -q -m "not slow"
       - run: pytest -q -m slow
       - run: jcm-metal parity --leave-one-out

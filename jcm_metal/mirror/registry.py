@@ -9,25 +9,35 @@ wrote it:
 2. the mirror says it supports the term's configuration;
 3. the jcm code it copies is what it was last compared with
    (:mod:`~jcm_metal.mirror.lock`);
-4. the parameters it was not seen to follow have the values it was compared at;
+4. the term is configured as it was then, except for settings the mirror is
+   known to follow (:mod:`~jcm_metal.mirror.settings`);
 5. the mirrors whose output it takes over directly are in use too.
+
+The terms without a mirror matter too. Mirrors may keep results from them, and
+which results they can do without is known only for terms that were there when the
+mirrors were compared with jcm. So the lock has an entry for each of those.
 """
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fnmatch
 import logging
 import weakref
 from typing import Any, ClassVar, Iterable, Iterator
 
-import jax
-import numpy as np
-from flax import nnx
-
 from jcm_metal.mirror import lock as lock_module
+from jcm_metal.mirror.settings import settings
 
 logger = logging.getLogger(__name__)
+
+_ASIDE = "runs as jcm's own code"
+
+
+def class_path(term: Any) -> str:
+    """Return the import path of ``term``'s class, as ``"module:Class"``."""
+    return f"{type(term).__module__}:{type(term).__qualname__}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,6 +74,11 @@ class TermMirror:
     #: disturbed inputs do to jcm, with what is accepted instead and why. Show
     #: that it is rounding first, by comparing both with jcm in float64.
     accepted: ClassVar[dict[str, Accepted]] = {}
+    #: Settings of the term, as patterns, that this mirror is right for at any
+    #: value, with the reason. Only for what the parameter audit cannot find out:
+    #: it varies the parameters that are real numbers, and not options, indices
+    #: or what was worked out from the grid.
+    follows: ClassVar[dict[str, str]] = {}
 
     def __init__(self, term: Any) -> None:
         self.term = term
@@ -72,25 +87,6 @@ class TermMirror:
     def unsupported(cls, term: Any) -> str | None:
         """Return why ``term``'s configuration is not covered, else ``None``."""
         return None
-
-
-def parameter_values(term: Any) -> dict[str, np.ndarray]:
-    """Return ``term``'s numeric parameters by path.
-
-    These are the leaves of its ``nnx.Param`` attributes, the set jcm
-    differentiates with respect to.
-    """
-    if not isinstance(term, nnx.Module):
-        return {}
-    leaves = jax.tree_util.tree_flatten_with_path(nnx.state(term, nnx.Param))[0]
-    return {parameter_name(path): np.asarray(leaf) for path, leaf in leaves}
-
-
-def parameter_name(path: Any) -> str:
-    """Return the dotted name of one leaf of ``nnx.state(term, nnx.Param)``."""
-    # flax puts each parameter's leaves under a ``value`` attribute.
-    return ".".join(jax.tree_util.keystr((key,), simple=True) for key in path
-                    if getattr(key, "name", None) != "value")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -104,6 +100,8 @@ class Selection:
     mirrors: dict[int, TermMirror]
     #: Why each registered mirror whose term is present is not in use.
     skipped: dict[str, str]
+    #: Why nothing is known of what these terms, which have no mirror, read.
+    unfamiliar: dict[str, str] = dataclasses.field(default_factory=dict)
     #: ``None`` compiles neighbouring jcm terms into one function. With a dict,
     #: each is compiled by itself and kept there, so that many selections of one
     #: physics can share them (the parity check tries some fifty).
@@ -120,21 +118,17 @@ class Selection:
 
     @property
     def complete(self) -> bool:
-        """Whether every term that has a mirror runs as one.
+        """Whether this is a set of terms whose needs are known.
 
-        Only then may a mirror keep a result to itself on the grounds that the
-        terms known to read it are mirrors too.
+        That takes every term that has a mirror to run as one, and every other to
+        be as it was when they were compared. Only then may a mirror keep a result
+        to itself on the grounds that the terms that read it are mirrors too.
         """
-        return not self.skipped
+        return not (self.skipped or self.unfamiliar)
 
     def uses(self, name: str) -> bool:
         """Return whether the mirror ``name`` is in use."""
         return any(mirror.name == name for mirror in self.mirrors.values())
-
-    @property
-    def term_names(self) -> frozenset[str]:
-        """The names of the terms that run as mirrors."""
-        return frozenset(m.term.name for m in self.mirrors.values())
 
 
 class Registry:
@@ -144,9 +138,8 @@ class Registry:
         self.lock = lock
         self.stale_variable = stale_variable
         self.mirrors: dict[str, type[TermMirror]] = {}
-        #: jcm code the package relies on without replacing it, by lock name:
-        #: ``"module:Class"`` of a term, or ``None`` if it is not a term.
-        self.relied_on: dict[str, str | None] = {}
+        #: Lock names of jcm code outside any term that the package copies.
+        self.relied_on: set[str] = set()
         self._selections: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._reported: set[str] = set()
 
@@ -159,18 +152,22 @@ class Registry:
         self.mirrors[cls.reference] = cls
         return cls
 
-    def rely_on(self, name: str, reference: str | None = None) -> str:
-        """Keep a lock entry for jcm code this package makes assumptions about.
+    def rely_on(self, name: str) -> str:
+        """Keep a lock entry for jcm code this package copies outside any term.
 
-        Ask :meth:`usable` with ``name`` before acting on the assumption.
+        Ask :meth:`usable` with ``name`` before using the copy.
         """
-        self.relied_on[name] = reference
+        self.relied_on.add(name)
         return name
 
     def for_term(self, term: Any) -> type[TermMirror] | None:
         """Return the mirror registered for exactly ``term``'s class."""
-        kind = type(term)
-        return self.mirrors.get(f"{kind.__module__}:{kind.__qualname__}")
+        return self.mirrors.get(class_path(term))
+
+    def lock_name(self, term: Any) -> str:
+        """Return the name of ``term``'s entry in the lock file."""
+        mirror = self.for_term(term)
+        return class_path(term) if mirror is None else mirror.name
 
     def stale_reason(self, name: str) -> str | None:
         """Return how ``name``'s reference differs from its lock entry."""
@@ -183,18 +180,24 @@ class Registry:
             return f"not the jcm it was compared with: {shown}{more}"
         return None
 
-    def _pinned_reason(self, name: str, term: Any) -> str | None:
-        pinned = self.lock.entries.get(name, {}).get("pinned", {})
-        if not pinned:
+    def settings_reason(self, cls: type[TermMirror], term: Any) -> str | None:
+        """Return which setting of ``term`` the mirror was not compared at."""
+        entry = self.lock.entries.get(cls.name)
+        if entry is None:  # usable() has more to say about that
             return None
-        values = parameter_values(term)
-        for key, locked in pinned.items():
-            if key not in values:
-                return f"its parameter {key} no longer exists"
-            if not np.array_equal(np.asarray(values[key], np.float32),
-                                  np.asarray(locked, np.float32)):
-                return (f"{key} differs from {locked}, and the mirror was not "
-                        "seen to follow it")
+        compared, followed = entry.get("settings", {}), entry.get("follows", ())
+        now = settings(term)
+        for name in sorted(compared.keys() | now.keys()):
+            if name in followed or any(
+                    fnmatch.fnmatch(name, pattern) for pattern in cls.follows):
+                continue
+            if name not in now:
+                return f"the term no longer has {name}"
+            if name not in compared:
+                return f"it was never compared with {name} set"
+            if now[name] != compared[name]:
+                return (f"{name} is {now[name]}; it was compared with jcm at "
+                        f"{compared[name]} and is not known to follow a change")
         return None
 
     def usable(self, name: str) -> tuple[bool, str | None]:
@@ -208,6 +211,9 @@ class Registry:
     def select(self, physics: Any, disabled: Iterable[str] = (),
                verified: bool = True) -> Selection:
         """Return the mirrors to use for ``physics``, decided once per object.
+
+        A parameter changed after that is not noticed. jcm is the same: it
+        compiles a physics object's parameters into its first run.
 
         The parity check isolates a mirror by naming the others in
         ``disabled``, and takes them whatever the lock says with
@@ -236,23 +242,34 @@ class Registry:
                 verified: bool) -> Selection:
         chosen: dict[str, tuple[type[TermMirror], Any]] = {}
         skipped: dict[str, str] = {}
+        unfamiliar: dict[str, str] = {}
         for term in physics.terms:
             cls = self.for_term(term)
             if cls is None:
+                known, reason = (self.usable(class_path(term)) if verified
+                                 else (True, None))
+                if reason is not None:
+                    self._report(logging.INFO, class_path(term), reason,
+                                 "is taken to read the same results although"
+                                 if known else
+                                 "gets every result handed back from the GPU")
+                if not known:
+                    unfamiliar[class_path(term)] = reason
                 continue
             if cls.name in disabled:
                 skipped[cls.name] = "disabled"
                 continue
             reason = cls.unsupported(term)
             if reason is None and verified:
-                reason = self._pinned_reason(cls.name, term)
+                reason = self.settings_reason(cls, term)
             if reason is not None:
                 skipped[cls.name] = reason
                 self._report(logging.INFO, cls.name, reason)
                 continue
             use, stale = self.usable(cls.name) if verified else (True, None)
             if stale is not None:
-                self._report(logging.WARNING, cls.name, stale, used=use)
+                self._report(logging.WARNING, cls.name, stale,
+                             "is used although" if use else _ASIDE)
             if use:
                 chosen[cls.name] = (cls, term)
             else:
@@ -268,12 +285,10 @@ class Registry:
                 skipped[name] = f"it needs {needed}, which is not in use"
                 self._report(logging.INFO, name, skipped[name])
         return Selection({id(term): cls(term) for cls, term in chosen.values()},
-                         skipped)
+                         skipped, unfamiliar)
 
     def _report(self, level: int, name: str, reason: str,
-                used: bool = False) -> None:
+                outcome: str = _ASIDE) -> None:
         if name not in self._reported:
             self._reported.add(name)
-            logger.log(level, "%s %s: %s", name,
-                       "is used although" if used else "runs as jcm's own code",
-                       reason)
+            logger.log(level, "%s %s: %s", name, outcome, reason)

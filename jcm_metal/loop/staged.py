@@ -34,23 +34,21 @@ from jcm.physics_interface import (
 from jcm.terrain import TerrainData
 
 from jcm_metal import runtime
-from jcm_metal.mirrors import REGISTRY, Selection
+from jcm_metal.mirrors import REGISTRY, Selection, class_path
 from jcm_metal.runtime import metal_kernel, mx
 
 #: jcm terms that run as JAX and read only the surface-level fields of these
 #: diagnostics. Their kernels always hand those back, so such a reader does not
 #: make them hand back the column fields too. This is knowledge about the terms'
-#: code, so it is trusted only while that code is what the lock recorded.
+#: code; ``Selection.complete`` vouches that the code is still the same.
 _SURFACE_READERS = {
     "convection": (
-        REGISTRY.rely_on("SlimLand", "jcm.physics.surface.slim.slim_term:SlimLand"),
-        REGISTRY.rely_on("EchamSurfaceExchange", "jcm.physics.surface.echam."
-                         "surface_exchange_publisher:EchamSurfaceExchange"),
+        "jcm.physics.surface.slim.slim_term:SlimLand",
+        "jcm.physics.surface.echam.surface_exchange_publisher:EchamSurfaceExchange",
     ),
     "vertical_diffusion": (
-        REGISTRY.rely_on("EchamSurface", "jcm.physics.surface.echam."
-                         "surface_physics:EchamSurface"),
-        "EchamSurfaceExchange",
+        "jcm.physics.surface.echam.surface_physics:EchamSurface",
+        "jcm.physics.surface.echam.surface_exchange_publisher:EchamSurfaceExchange",
     ),
 }
 
@@ -1147,17 +1145,15 @@ def _step_settings(physics: Any, selection: Selection) -> dict[str, Any]:
     def readers(*keys, after=()):
         # A term that could run as a kernel and does not reads whatever it
         # likes, and so may the terms that usually take its results from the
-        # GPU: everything is handed back then.
-        found = sorted(selection.skipped)
+        # GPU, or one that nobody has looked at: everything is handed back then.
+        found = sorted({**selection.skipped, **selection.unfamiliar})
         for term in after or physics.terms:
             mirror = selection.get(term)
             if mirror is not None:
                 if mirror.reads_in_jax().intersection(keys):
                     found.append(names[id(term)])
             elif declares(term, *keys):
-                kind = type(term).__name__
-                if not (kind in _SURFACE_READERS.get(keys[0], ())
-                        and REGISTRY.usable(kind)[0]):
+                if class_path(term) not in _SURFACE_READERS.get(keys[0], ()):
                     found.append(names[id(term)])
         return tuple(found)
 

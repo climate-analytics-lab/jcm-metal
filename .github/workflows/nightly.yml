@@ -1,6 +1,7 @@
-# Follows jcm's development branch. Nothing to do if no fingerprint changed. If
-# some did, record the new code for the kernels that still agree with jcm, and open
-# an issue with the comparison (or add to the open one) about those that do not.
+# Follows jcm's development branch. Nothing to do if neither the code the kernels
+# copy nor its default settings changed. If some did, record the new ones for the
+# kernels that still agree with jcm, and open an issue with the comparison (or add
+# to the open one) about those that do not.
 name: nightly
 
 on:
@@ -15,7 +16,7 @@ permissions:
 jobs:
   follow-jcm:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 350
     env:
       JAX_PLATFORMS: cpu
       JCM_METAL_EMULATE: "1"
@@ -37,7 +38,7 @@ jobs:
       - id: status
         run: |
           stale=false
-          jcm-metal status > status.txt || stale=true
+          jcm-metal status --settings > status.txt || stale=true
           cat status.txt
           echo "stale=$stale" >> "$GITHUB_OUTPUT"
       - id: parity
@@ -45,6 +46,9 @@ jobs:
         continue-on-error: true
         shell: bash -o pipefail {0}
         run: jcm-metal parity --leave-one-out --write-lock | tee parity.txt
+      - name: See which parameters the recorded kernels still follow
+        if: steps.status.outputs.stale == 'true'
+        run: jcm-metal parameters --write-lock
       - name: Record the jcm code the kernels agree with
         if: steps.status.outputs.stale == 'true'
         run: |

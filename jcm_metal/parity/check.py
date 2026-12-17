@@ -8,15 +8,15 @@ between kernels and JAX are checked with it, and that a new mirror gets its chec
 by being registered. The same step with every mirror in use is what a model run
 does, and with every mirror but one is what it does once jcm has outrun that one.
 
-A mirror that passes has its reference fingerprinted: a model step is traced with
-:func:`jcm_metal.mirror.fingerprint.watch` on, and the hashes of the functions
-that ran inside the mirror's jcm term go into the lock with the measured errors.
-The functions that ran outside every term are what the run loop and the dynamics
-copy, so they are recorded from the same trace.
+A mirror that passes has its reference fingerprinted: jcm's run loop is traced, and
+the hashes of the functions that ran inside the mirror's jcm term go into the lock
+with the measured errors. The functions that ran outside every term are what the run
+loop and the dynamics copy, so they are recorded from the same trace.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -27,8 +27,9 @@ from jcm.predictions import physics_output_fields
 
 from jcm_metal.loop import staged
 from jcm_metal.mirror import fingerprint
+from jcm_metal.mirror.trace import functions_by_term
 from jcm_metal.mirrors import DYNAMICS, REGISTRY, RUN_LOOP, load_all
-from jcm_metal.parity.compare import Field, Noise
+from jcm_metal.parity.compare import Field, Noise, named
 
 #: Packages whose code this one copies.
 PACKAGES = ("jcm", "rrtmgp", "m7_jax", "dinosaur")
@@ -66,6 +67,7 @@ class Reference:
             REGISTRY.for_term, self.physics.terms) if cls is not None}
         self._term_code: dict = {}
         self._selections: dict[tuple, Any] = {}
+        self._without: dict[frozenset[str], dict[str, np.ndarray]] = {}
         self._window = None
         state = world.run_state
         self.request = RunRequest(
@@ -146,15 +148,28 @@ class Reference:
     def check(self, names: Iterable[str], as_run: bool = False) -> list[Field]:
         """Compare one physics step with jcm's, worst field first."""
         return self.noise.compare(self.run(self.selection(names, as_run)),
-                                  **self._declared(names))
+                                  **self._declared(self.with_needs(names)))
+
+    def check_alone(self, name: str) -> list[Field]:
+        """Compare one physics step with and without the mirror ``name``.
+
+        If it needs others, both steps have those, so that what they declare as
+        accepted does not cover for this one. They are checked by themselves.
+        """
+        needed = frozenset(self.with_needs([name]) - {name})
+        if needed and needed not in self._without:
+            self._without[needed] = named(self.run(self.selection(needed)))
+        return self.noise.compare(
+            self.run(self.selection([name])), **self._declared([name]),
+            reference=self._without.get(needed))
 
     def _declared(self, names: Iterable[str]) -> dict[str, Any]:
-        """Return what the mirrors in use say about fields they change."""
-        used = [self.present[name] for name in self.with_needs(names)]
+        """Return what the mirrors ``names`` say about fields they change."""
+        used = [self.present[name] for name in names]
         return {
             "skip": [pattern for cls in used for pattern in cls.not_compared],
-            "accepted": {pattern: limit for cls in used
-                         for pattern, limit in cls.accepted.items()}}
+            "accepted": [declared for cls in used
+                         for declared in cls.accepted.items()]}
 
     def check_window(self, names: Iterable[str],
                      as_run: bool = False) -> list[Field]:
@@ -177,10 +192,11 @@ class Reference:
             self._window = self._noise(
                 run_jcm, self.request.initial_state,
                 margin=WINDOW_MARGIN, least_bias=WINDOW_BIAS)
+            release_compiled_code()
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(
                 _window_result(model, run.run(model, self.request)),
-                **self._declared(names))
+                **self._declared(self.with_needs(names)))
 
 
 def release_compiled_code() -> None:
@@ -195,7 +211,7 @@ def release_compiled_code() -> None:
             used = sum(1 for _ in maps)
     except OSError:
         return
-    if used > limit // 3:
+    if used > limit // 4:
         jax.clear_caches()
 
 
@@ -212,49 +228,57 @@ def _window_result(model: Any, returned: tuple) -> dict[str, Any]:
 
 
 def references(world: Any) -> dict[str, dict[str, str]]:
-    """Fingerprint all jcm code this package copies or relies on, by lock name."""
+    """Fingerprint all jcm code this package copies or relies on, by lock name.
+
+    The terms without a mirror are included, because which results may stay on
+    the GPU depends on what they read.
+    """
+    terms, runs = _loop_variants(world)
+    by_term, outside = functions_by_term(
+        terms, runs, REGISTRY.lock_name, PACKAGES)
+    # What a run writes down about itself is not something to copy.
+    outside = {n for n in outside if not n.startswith("jcm.provenance:")}
+    dynamics = {n for n in outside if n.startswith(("dinosaur.", "jcm.dycore."))}
+    return {name: fingerprint.record(names, PACKAGES) for name, names in {
+        **by_term, DYNAMICS: dynamics, RUN_LOOP: outside - dynamics}.items()}
+
+
+def _loop_variants(world: Any) -> tuple[list[Any], list[Callable[[], Any]]]:
+    """Return traces of jcm's run loop that between them use all of its options.
+
+    With them come the terms that take part. ``tests/test_run_loop.py`` compares
+    those options with jcm one by one.
+    """
     from jcm.model import Model
+    from jcm.observers import TrackObserver
     from jcm.output_selection import OutputSelection
+    from jcm.physics.diagnostics.state_sampler import StateSampler
     from jcm.run_backends import RunRequest
 
-    load_all()
-    watched = {cls.reference: cls.name for cls in REGISTRY.mirrors.values()}
-    watched |= {ref: name for name, ref in REGISTRY.relied_on.items() if ref}
-    seen: dict[str, set[str]] = {}
-    originals = {}
-
-    def record_calls(kind):
-        original = originals[kind] = kind.__call__
-        name = watched.get(f"{kind.__module__}:{kind.__qualname__}")
-
-        def recorded(self, *args, **kwargs):
-            # A nested watch hides the term from the one around the model step.
-            with fingerprint.watch(PACKAGES) as names:
-                out = original(self, *args, **kwargs)
-            if name is not None:
-                seen.setdefault(name, set()).update(names)
-            return out
-
-        kind.__call__ = recorded
-
     model, state = world.model, world.run_state
-    step = f"{int(model.dt_si.m)} seconds"
-    outside: set[str] = set()
-    for kind in {type(term) for term in model.physics.terms}:
-        record_calls(kind)
-    try:
-        for averages in (True, False):
-            fingerprint.clear_caches(PACKAGES)
-            request = RunRequest(
-                state.dynamics, state.physics, state.time, state.step,
-                world.forcing, step, step, averages, (), 0, (), OutputSelection())
-            with fingerprint.watch(PACKAGES) as names:
-                Model._run_from_state.lower(model, *request.run_args())
-            # What a run writes down about itself is not something to copy.
-            outside |= {n for n in names if not n.startswith("jcm.provenance:")}
-    finally:
-        for kind, original in originals.items():
-            kind.__call__ = original
-    dynamics = {n for n in outside if n.startswith(("dinosaur.", "jcm.dycore."))}
-    seen[DYNAMICS], seen[RUN_LOOP] = dynamics, outside - dynamics
-    return {name: fingerprint.record(names) for name, names in seen.items()}
+    window = f"{2 * int(model.dt_si.m)} seconds"
+    # What Model(observers=...) does, with the world's own physics.
+    observing = copy.copy(model)
+    observing.observers = (TrackObserver.stations(
+        [0.0], [0.0], variables=("temperature",), vertical="profile"),)
+    observing.observers[0].cache_grid(model.coords)
+    observing.physics = model.physics + StateSampler()
+    observing.physics.cache_coords(model.coords)
+    carry = {**observing.physics.get_empty_data(model.coords), **state.physics}
+
+    def variant(model, averages, **options):
+        request = RunRequest(**{
+            "initial_state": state.dynamics, "initial_physics_state": state.physics,
+            "initial_time": state.time, "initial_step": state.step,
+            "forcing": world.forcing, "save_interval": window, "total_time": window,
+            "output_averages": averages, "observer_xs": (), "snapshot_stride": 0,
+            "snapshot_fields": (), "output_selection": OutputSelection(), **options})
+        return lambda: Model._run_from_state.lower(model, *request.run_args())
+
+    return observing.physics.terms, [
+        variant(observing, True, initial_physics_state=carry,
+                snapshot_stride=1, snapshot_fields=("radiation.toa_sw_up",),
+                output_selection=OutputSelection(drop=("radiation",)),
+                observer_xs=observing.prepare_observers(
+                    state.time, window, window)),
+        variant(model, False)]

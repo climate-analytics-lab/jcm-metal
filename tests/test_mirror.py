@@ -5,12 +5,16 @@ import sys
 from types import SimpleNamespace
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
-from flax import nnx
+import tree_math
+from flax import nnx, struct
 
 from jcm_metal.mirror import fingerprint
 from jcm_metal.mirror.lock import Lock
 from jcm_metal.mirror.registry import Registry, TermMirror
+from jcm_metal.mirror.settings import settings
+from jcm_metal.mirror.trace import functions_by_term
 
 SOURCE = '''
 """A reference package."""
@@ -89,13 +93,18 @@ def package(tmp_path, monkeypatch):
             (directory / name).write_text(text)
         forget()
         importlib.invalidate_caches()
-        fingerprint._definitions.cache_clear()
+        _forget_files()
         sys.dont_write_bytecode = True
         return importlib.import_module("reference_package")
 
     yield write
     forget()
+    _forget_files()
+
+
+def _forget_files():
     fingerprint._definitions.cache_clear()
+    fingerprint._bindings.cache_clear()
 
 
 def _record(module):
@@ -103,7 +112,7 @@ def _record(module):
     fingerprint.clear_caches(["reference_package"])
     with fingerprint.watch(["reference_package"]) as names:
         module.Term()(jnp.ones(2))
-    return fingerprint.record(names)
+    return fingerprint.record(names, ["reference_package"])
 
 
 def test_watch_finds_what_runs_and_the_data_it_names(package):
@@ -151,7 +160,42 @@ def test_edits_that_change_the_reference(package, edit, name):
         name = name.replace("constants.", "reference_package.constants:")
     else:
         name = f"reference_package:{name}"
-    assert {k for k in before if now[k] != before[k]} == {name}
+    changed = {k for k in before if now[k] != before[k]}
+    # A caller loses a name when the function that had it is gone.
+    assert name in changed and changed <= {name, "reference_package:Term.__call__"}
+
+
+#: More ways for a function to depend on the module around it.
+INDIRECT = '''
+import functools
+import reference_package.constants
+def _scale(x, k):
+    return k * x
+scaled = functools.partial(_scale, k=2.0)
+HANDLERS = {"k": 1.0, "f": not_called}
+def indirect(x):
+    return x + reference_package.constants.NOT_READ + HANDLERS["k"] + scaled(x)
+
+class Other('''
+
+
+@pytest.mark.parametrize("edit", [
+    ("NOT_READ = 3.0", "NOT_READ = 4.0"),
+    ('"k": 1.0', '"k": 9.0'),
+    ("k=2.0)", "k=5.0)"),
+    ("def indirect", "helper = not_called\ndef indirect"),
+    ("import reference_package.constants as constants",
+     "import reference_package as constants\nconstants.OFFSET = 1.0"),
+], ids=["constant by its full path", "table with a function in it", "partial",
+        "called name bound again", "other import"])
+def test_edits_around_the_reference(package, edit):
+    base = (("\nclass Other(", INDIRECT),
+            ("return helper(y) + TABLE[0]", "return indirect(helper(y)) + TABLE[0]"))
+    before = _record(package(*base))
+    assert fingerprint.current(before) == before
+    package(*base, edit)
+    now = fingerprint.current(before)
+    assert {k for k in before if now[k] != before[k]}
 
 
 class _Setup:
@@ -184,14 +228,20 @@ class _Setup:
 
     def lock(self, module, **extra):
         self.registry.lock.write({
-            "Term": {"reference": _record(module), **extra},
-            "Other": {"reference": fingerprint.record(
-                ["reference_package:Other.__call__"])}}, compared_with={})
+            "Term": {"reference": _record(module),
+                     "settings": settings(module.Term()), **extra},
+            "Other": {"reference": _other(module)}}, compared_with={})
+
+    def select(self, *terms):
+        return self.registry.select(self.make(*terms) if terms else self.physics)
 
     def names(self, *terms):
-        physics = self.make(*terms) if terms else self.physics
-        selection = self.registry.select(physics)
+        selection = self.select(*terms)
         return {m.name for m in selection.mirrors.values()}, selection.skipped
+
+
+def _other(module):
+    return fingerprint.record([f"{module.__name__}:Other.__call__"])
 
 
 def test_a_mirror_never_compared_is_not_used(package, tmp_path):
@@ -230,18 +280,101 @@ def test_a_mirror_goes_with_the_one_it_needs(package, tmp_path):
                        "Other": "it needs Term, which is not in use"}
 
 
-def test_a_pinned_parameter_must_keep_its_value(package, tmp_path):
+def test_a_setting_must_be_as_it_was_compared_or_one_that_is_followed(
+        package, tmp_path):
     module = package()
     setup = _Setup(module, tmp_path / "lock.json")
-    setup.lock(module, pinned={"rate": 0.5})
+    setup.lock(module)
     assert setup.names(module.Term(0.5))[0] == {"Term"}
     used, skipped = setup.names(module.Term(0.6))
-    assert not used and "not seen to follow" in skipped["Term"]
+    assert not used and "rate is 0.6" in skipped["Term"]
 
+    setup.lock(module, settings={}, follows=["rate"])
+    assert setup.names(module.Term(0.6))[0] == {"Term"}
+
+    setup.lock(module)
+    setup.registry.mirrors["reference_package:Term"].follows = {"ra*": "read"}
+    assert setup.names(module.Term(0.6))[0] == {"Term"}
+
+
+def test_a_setting_the_lock_does_not_know_counts(package, tmp_path):
+    module = package()
     setup = _Setup(module, tmp_path / "lock.json")
-    setup.lock(module, pinned={"renamed": 0.5})
-    used, skipped = setup.names(module.Term(0.5))
-    assert not used and "no longer exists" in skipped["Term"]
+    setup.lock(module)
+    term = module.Term()
+    term.scheme = "new"
+    assert "never compared with scheme" in setup.names(term)[1]["Term"]
+
+    setup.lock(module, settings={"rate": 0.5, "old": True})
+    assert "no longer has old" in setup.names(module.Term())[1]["Term"]
+
+
+def test_settings_have_names_and_ignore_precision_and_arrays():
+    @tree_math.struct
+    class Coefficients:
+        width: jnp.ndarray
+        count: jnp.ndarray
+
+    @struct.dataclass
+    class Options:
+        rate: jnp.ndarray
+        scheme: str = struct.field(pytree_node=False, default="a")
+
+    class Term(nnx.Module):
+        def __init__(self, kind):
+            self.coefficients = nnx.Param(Coefficients(kind(0.1), jnp.asarray(3)))
+            self.options = nnx.Param(Options(kind(0.2)))
+            self.sizes = (kind(0.3), "x")
+            self.table = np.zeros(4)
+            self.lookup = nnx.data({"t": jnp.zeros(4), "n": 2})
+            self.long = tuple(range(99))
+
+    found = settings(Term(np.float32))
+    assert found == settings(Term(float))
+    assert set(found) == {"coefficients.width", "coefficients.count",
+                          "options.rate", "options.scheme", "sizes", "lookup",
+                          "long"}
+    assert found["coefficients.width"] == pytest.approx(0.1)
+    assert found["long"].startswith("sha256:")
+
+
+def test_a_term_without_a_mirror_must_be_the_one_seen_in_the_check(
+        package, tmp_path, caplog):
+    module = package()
+    setup = _Setup(module, tmp_path / "lock.json")
+    del setup.registry.mirrors["reference_package:Other"]
+    setup.lock(module)
+    selection = setup.select()
+    assert not selection.skipped and not selection.complete
+    assert "never been compared" in selection.unfamiliar["reference_package:Other"]
+
+    setup.registry.lock.write(
+        {"reference_package:Other": {"reference": _other(module)}}, compared_with={})
+    assert setup.select(setup.term, setup.other).complete
+
+    changed = package(("return x - 1", "return x - 2"),
+                      ("return not_called(x)", "return 2 * not_called(x)"))
+    setup = _Setup(changed, tmp_path / "lock.json")
+    del setup.registry.mirrors["reference_package:Other"]
+    assert "reference_package:Other" in setup.select().unfamiliar
+
+
+def test_functions_are_sorted_by_the_term_that_runs_them(package):
+    module = package()
+    term, other = module.Term(), module.Other()
+
+    def run():
+        module.square(1.0)
+        term(jnp.ones(2))
+        other(jnp.ones(2))
+
+    by_term, outside = functions_by_term(
+        [term, other], [run], lambda t: type(t).__name__, ["reference_package"])
+    assert outside == {"reference_package:square"}
+    assert by_term["Other"] == {"reference_package:Other.__call__",
+                                "reference_package:not_called"}
+    assert "reference_package:helper" in by_term["Term"]
+    assert type(term).__call__.__name__ == "__call__"
 
 
 def test_a_subclass_is_not_the_class(package, tmp_path):

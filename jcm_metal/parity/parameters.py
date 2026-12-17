@@ -1,9 +1,11 @@
 """Find the parameters a kernel does not follow.
 
 A kernel that has a coefficient typed into its source agrees with jcm until
-somebody changes that coefficient in their configuration. So each numeric
-parameter of each mirrored term is nudged in turn, in jcm and in the mirror, and
-the two responses compared.
+somebody changes that coefficient in their configuration. So each parameter of each
+mirrored term that is a real number is nudged in turn, in jcm and in the mirror, and
+the two responses compared. Options and whole numbers have no small change to try, so a
+mirror counts as right only for their values in the test world, unless it
+declares otherwise (``follows``).
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from jcm_metal.mirror.registry import parameter_name
+from jcm_metal.mirror import settings
 from jcm_metal.mirrors import REGISTRY
 from jcm_metal.parity.check import Reference
 from jcm_metal.parity.compare import named
@@ -49,8 +51,8 @@ def _verdict(base: Any, jcm: Any, mirror_base: Any, mirror: Any) -> str:
     return FOLLOWS if moved else NO_EFFECT
 
 
-def audit(reference: Reference, name: str) -> Iterator[tuple[str, Any, str]]:
-    """Yield ``(parameter, value, verdict)`` for each parameter of a mirror."""
+def audit(reference: Reference, name: str) -> Iterator[tuple[str, str]]:
+    """Yield ``(parameter, verdict)`` for each real parameter of a mirror."""
     physics, inputs = reference.physics, reference.inputs
     term = next(t for t in physics.terms
                 if getattr(REGISTRY.for_term(t), "name", None) == name)
@@ -83,7 +85,7 @@ def audit(reference: Reference, name: str) -> Iterator[tuple[str, Any, str]]:
     leaves, structure = jax.tree_util.tree_flatten_with_path(original)
     jcm_base, mirror_base = run_jcm(original), run_mirror()
     try:
-        for index, (path, leaf) in enumerate(leaves):
+        for index, (parameter, leaf) in enumerate(settings.parameters(term)):
             if not jnp.issubdtype(jnp.result_type(leaf), jnp.floating):
                 continue
             nudge = jnp.where(jnp.asarray(leaf) == 0, NUDGE,
@@ -92,8 +94,8 @@ def audit(reference: Reference, name: str) -> Iterator[tuple[str, Any, str]]:
             values[index] = nudge.astype(jnp.result_type(leaf))
             changed = jax.tree.unflatten(structure, values)
             nnx.update(term, changed)
-            yield (parameter_name(path), np.asarray(leaf).tolist(),
-                   _verdict(jcm_base, run_jcm(changed), mirror_base, run_mirror()))
+            yield parameter, _verdict(
+                jcm_base, run_jcm(changed), mirror_base, run_mirror())
     finally:
         nnx.update(term, original)
         selection.mirrors[id(term)] = type(selection.get(term))(term)

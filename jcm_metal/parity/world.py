@@ -1078,6 +1078,23 @@ IDLE_BRANCHES: dict[tuple[str, str], str] = {
 }
 
 
+def _float32():
+    """Have the aerosol terms run in float32, as the Metal path does.
+
+    M7-JAX turns x64 on when its term is built unless it is told not to.
+    """
+    return _environment(M7_JAX_ENABLE_X64="0", JAM_MICROPHYSICS_ENABLE_X64="0")
+
+
+def build_physics() -> Any:
+    """Return the physics of the test world alone, which takes no spin-up."""
+    with (tempfile.TemporaryDirectory(prefix="parity_world_") as scratch,
+          _float32()):
+        model = _build_model(Path(scratch))[0]
+        jax.config.update("jax_enable_x64", False)
+    return model.physics
+
+
 def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -> World:
     """Build the test world: model, forcing and the state after ``spin_up_steps`` steps.
 
@@ -1092,9 +1109,7 @@ def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -
     from jcm.checkpoint import load_checkpoint, save_checkpoint
 
     with tempfile.TemporaryDirectory(prefix="parity_world_") as scratch:
-        # M7-JAX turns x64 on when its term is built; the world runs float32
-        # as the Metal path does, so the term is told so.
-        with _environment(M7_JAX_ENABLE_X64="0", JAM_MICROPHYSICS_ENABLE_X64="0"):
+        with _float32():
             model, grid, geo, rng = _build_model(Path(scratch))
             jax.config.update("jax_enable_x64", False)
             forcing = _build_forcing(model, grid, geo, rng)

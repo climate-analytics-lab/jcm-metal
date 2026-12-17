@@ -4,14 +4,17 @@
     Run every mirror (or those named) against jcm, alone and all together, and
     print the fields that differ. ``--leave-one-out`` adds a round without each
     mirror in turn, the state a model is in when jcm has outrun that one.
-    ``--write-lock`` records the jcm code each passing mirror was compared with.
-    Exits with an error if any round fails.
+    ``--write-lock`` records the jcm code and the settings each passing mirror was
+    compared with. Exits with an error if any round fails.
 ``parameters``
-    Nudge every parameter of every mirrored term and list those the kernel does
-    not follow. ``--write-lock`` pins them to their present values. Slow.
+    Nudge every real-valued parameter of every mirrored term and list those the
+    kernel does not follow. With ``--write-lock`` the lock records those it does
+    follow, so that they may be changed, and only the mirrors that have no such
+    record for the present jcm code are audited. Slow.
 ``status``
     Say which mirrors the installed jcm has left behind, and why. Reads source
-    files only, so it takes seconds.
+    files only, so it takes seconds. ``--settings`` also builds the physics of the
+    test world, to see whether jcm's defaults are what they were.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 import jax
+
+from jcm_metal.mirror.settings import settings
 
 
 def _versions() -> dict[str, str]:
@@ -44,6 +49,10 @@ def _versions() -> dict[str, str]:
 
 def parity(args: argparse.Namespace) -> int:
     """Run the parity check."""
+    if args.only and args.write_lock:
+        # The lock also vouches for the loop and for the mirrors in combination.
+        print("--write-lock takes a comparison of all mirrors; leave out --only")
+        return 2
     from jcm_metal.parity import check, world
 
     if args.cache:
@@ -61,14 +70,14 @@ def parity(args: argparse.Namespace) -> int:
         print(f"no such mirror here: {sorted(unknown)}; there are "
               f"{sorted(reference.present)}")
         return 2
-    errors = {}
+    passed = {}
     for name in names:
-        error = _round(reference, name, {name}, args)
-        if error is not None:
-            errors[name] = error
+        closest = _round(reference, name, {name}, args)
+        if closest is not None:
+            passed[name] = closest
     # A mirror that differs, and those that need it, are left out of use, so the
     # combinations to check are of the others.
-    failed = [name for name in names if name not in errors]
+    failed = [name for name in names if name not in passed]
     together = reference.without(*failed)
     combinations = {} if args.only else {"all together": together}
     if args.leave_one_out:
@@ -81,7 +90,7 @@ def parity(args: argparse.Namespace) -> int:
     if args.write_lock and broken:
         print("lock not written: the mirrors do not agree in combination")
     elif args.write_lock:
-        _write_lock(reference, errors)
+        _write_lock(reference, passed)
     return 1 if failed or broken else 0
 
 
@@ -89,8 +98,9 @@ def _round(reference, label: str, group: set[str], args,
            window: bool = False, as_run: bool = False) -> Any:
     """Check the mirrors ``group`` in use together and print the outcome.
 
-    One physics step, or with ``window`` the run loop over a dozen. Returns the
-    field that is closest to failing, or ``None`` if one fails.
+    One physics step, or with ``window`` the run loop over a dozen. A single mirror
+    is judged by what it changes, with those it needs in use before and after.
+    Returns the field that is closest to failing, or ``None`` if one fails.
     """
     from jcm_metal.parity.check import release_compiled_code
     from jcm_metal.parity.compare import Field
@@ -99,8 +109,11 @@ def _round(reference, label: str, group: set[str], args,
     label += " over 12 steps" if window else ""
     start = time.perf_counter()
     try:
-        fields = (reference.check_window if window else reference.check)(
-            group, as_run)
+        if len(group) == 1:
+            fields = reference.check_alone(*group)
+        else:
+            fields = (reference.check_window if window else reference.check)(
+                group, as_run)
     except Exception as error:  # noqa: BLE001 - report it and go on
         if args.verbose:
             raise
@@ -119,25 +132,38 @@ def _round(reference, label: str, group: set[str], args,
     return None if wrong else worst
 
 
-def _write_lock(reference, errors) -> None:
+def _write_lock(reference, passed: dict[str, Any]) -> None:
+    """Record what the mirrors that ``passed`` were compared with.
+
+    The other entries, of the code outside the mirrors, are evidence only once
+    all the mirrors have agreed in combination.
+    """
     from jcm_metal.mirrors import REGISTRY
     from jcm_metal.parity import check
 
+    terms = {REGISTRY.lock_name(t): t for t in reference.physics.terms}
     updates = {}
     for name, code in check.references(reference.world).items():
-        if name not in errors and name not in REGISTRY.relied_on:
+        mirror = reference.present.get(name)
+        if mirror is None:
+            updates[name] = {"reference": code}
             continue
-        updates[name] = {**REGISTRY.lock.entries.get(name, {}), "reference": code}
-        if name in errors:
-            updates[name]["closest_to_failing"] = str(errors[name])
-            mirror = reference.present[name]
-            for declared, value in (
-                    ("not_compared", mirror.not_compared),
-                    ("accepted", {field: dataclasses.asdict(limit) for field, limit
-                                  in mirror.accepted.items()})):
-                updates[name].pop(declared, None)
-                if value:
-                    updates[name][declared] = value
+        if name not in passed:
+            continue
+        entry = updates[name] = {"reference": code}
+        before = REGISTRY.lock.entries.get(name, {})
+        # What the audit found holds for the code it was made with.
+        if "follows" in before and before["reference"] == code:
+            entry["follows"] = before["follows"]
+        entry["settings"] = {
+            key: value for key, value in settings(terms[name]).items()
+            if key not in entry.get("follows", ())}
+        entry["closest_to_failing"] = str(passed[name])
+        if mirror.not_compared:
+            entry["not_compared"] = mirror.not_compared
+        if mirror.accepted:
+            entry["accepted"] = {field: dataclasses.asdict(limit)
+                                 for field, limit in mirror.accepted.items()}
     REGISTRY.lock.write(updates, compared_with=_versions())
     print(f"wrote {len(updates)} entries to {REGISTRY.lock.path}")
 
@@ -148,41 +174,62 @@ def parameters(args: argparse.Namespace) -> int:
     from jcm_metal.parity import check, parameters, world
 
     reference = check.Reference(world.build(cache_dir=args.cache))
-    updates = {}
-    for name in args.only or sorted(reference.present):
-        pinned = {}
-        for parameter, value, verdict in parameters.audit(reference, name):
-            print(f"{name}.{parameter}: {verdict}", flush=True)
-            if verdict != parameters.FOLLOWS:
-                pinned[parameter] = value
-        if name in REGISTRY.lock.entries:
-            entry = {k: v for k, v in REGISTRY.lock.entries[name].items()
-                     if k != "pinned"}
-            updates[name] = {**entry, **({"pinned": pinned} if pinned else {})}
+    entries = REGISTRY.lock.entries
+    names = args.only or sorted(reference.present)
     if args.write_lock:
-        REGISTRY.lock.write(updates, compared_with=_versions())
+        # The record extends a comparison with the jcm code of today.
+        current = [name for name in names if REGISTRY.lock.changed(name) == ()]
+        for name in sorted(set(names) - set(current)):
+            print(f"{name}: not audited, run parity --write-lock first")
+        names = [name for name in current
+                 if args.only or "follows" not in entries[name]]
+    for name in names:
+        verdicts = {}
+        for parameter, verdict in parameters.audit(reference, name):
+            print(f"{name}.{parameter}: {verdict}", flush=True)
+            verdicts[parameter] = verdict
+        if args.write_lock:
+            follows = sorted(p for p, verdict in verdicts.items()
+                             if verdict == parameters.FOLLOWS)
+            term = next(t for t in reference.physics.terms
+                        if REGISTRY.lock_name(t) == name)
+            # One at a time, as the whole audit takes long.
+            REGISTRY.lock.write({name: {
+                **entries[name], "follows": follows,
+                "settings": {key: value for key, value in settings(term).items()
+                             if key not in follows}}},
+                compared_with=_versions())
     return 0
 
 
-def status(_args: argparse.Namespace) -> int:
+def status(args: argparse.Namespace) -> int:
     """Report which mirrors are current."""
     from jcm_metal.mirrors import load_all
 
     registry = load_all()
+    terms = {}
+    if args.settings:
+        from jcm_metal.parity import world
+
+        terms = {registry.lock_name(t): t for t in world.build_physics().terms}
     stale = 0
     for name in sorted({c.name for c in registry.mirrors.values()}
-                       | set(registry.relied_on)):
+                       | registry.relied_on | set(registry.lock.entries)
+                       | set(terms)):
         changed = registry.lock.changed(name)
-        if changed:
-            stale += 1
-            print(f"CHANGED  {name}")
-            for item in changed:
-                print(f"           {item}")
-        elif changed is None:
-            stale += 1
+        mirror = registry.for_term(terms.get(name))
+        setting = mirror and registry.settings_reason(mirror, terms[name])
+        if changed is None:
             print(f"UNKNOWN  {name}: never compared")
+        elif changed or setting:
+            print(f"CHANGED  {name}")
+            for item in (*changed, *([setting] if setting else [])):
+                print(f"           {item}")
         else:
             print(f"current  {name}")
+            continue
+        # One that is not in the test world has nothing to become stale.
+        stale += changed is not None or name in terms
     return 1 if stale else 0
 
 
@@ -211,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--verbose", action="store_true",
                          help="print fields of passing mirrors; raise on errors")
     command = commands.add_parser("status", help="list mirrors jcm has outrun")
+    command.add_argument("--settings", action="store_true",
+                         help="also compare jcm's default settings (a minute)")
     command.set_defaults(run=status)
     args = parser.parse_args(argv)
     return args.run(args)

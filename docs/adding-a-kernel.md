@@ -48,18 +48,21 @@
    comparing both sides with jcm in float64. Both are copied to the lock file.
 
 3. **Check that its parameters are read:** `jcm-metal parameters --only SimpleDrag` changes
-   each parameter of the term in turn and looks for the same change in the kernel's result.
-   One the kernel does not follow is pinned: with another value, the term runs as jcm's code.
+   each real-valued parameter of the term in turn and looks for the same change in the kernel's
+   result. With another value of one that the kernel does not follow, or of any option, the term
+   runs as jcm's code. If the kernel is right for every value of an option, say so with `follows`
+   on the mirror: level indices that depend on the grid need this.
 
-4. **Record it:** `jcm-metal parity --write-lock`, and commit `reference.lock.json` with the
-   kernel.
+4. **Record it:** `jcm-metal parity --write-lock`, then `jcm-metal parameters --write-lock`, and
+   commit `reference.lock.json` with the kernel.
 
 ## A kernel jcm has outrun
 
 `jcm-metal status` lists the functions that changed. Look at the change in jcm, then:
 
 - `jcm-metal parity` still passes: the change did not affect the values (a refactoring, a
-  derivative). `--write-lock` records the new code.
+  derivative). `parity --write-lock` records the new code, and `parameters --write-lock` then
+  audits the kernels whose record changed.
 - it fails: port the change to the kernel, until it passes.
 
 `JCM_METAL_STALE=warn` uses outdated kernels anyway, to time or debug one.

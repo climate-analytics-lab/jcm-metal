@@ -37,7 +37,7 @@ A mirror is used for a term only if
 1. the term is exactly the class it was written for, not a subclass;
 2. it supports the term's configuration (`unsupported` says why not);
 3. the jcm code it copies has not changed since they were compared;
-4. the parameters it was not seen to follow have their usual values;
+4. the term is configured as it was then, except for settings the mirror is known to follow;
 5. the mirrors it takes GPU-side results from are in use.
 
 ## Avoiding drift
@@ -46,28 +46,33 @@ A mirror is used for a term only if
 |---|---|
 | a formula changes in jcm | fingerprint: the kernel steps aside |
 | a coefficient or table changes in jcm's source | the same; module-level data is hashed too |
-| a user sets a parameter the kernel ignores | pinned parameters: the kernel steps aside |
-| a term gains an option | fingerprint, since its code changed |
-| jcm's run loop or dynamics change | the loop has a fingerprint too; the backend declines |
-| a jcm term starts to read a field the GPU kept back | fingerprints of the terms the loop makes assumptions about |
+| a user sets a parameter or an option the kernel was never compared at | the recorded settings: the kernel steps aside |
+| a term gains an option | fingerprint, since its code changed; the option is also not in the record |
+| jcm's run loop or dynamics change | they have fingerprints too; the backend declines |
+| a run can ask for something new | the backend declines a request with a field it does not know |
+| a term that runs as JAX starts to read a field the GPU kept back, or a new term does | those terms have fingerprints as well: the kernels hand everything back |
 | a kernel was wrong from the start | the parity check, on every push |
 | the same kernel, but only when another has stepped aside | the parity check without each kernel in turn |
 
 **Fingerprints.** Nobody lists what a kernel copies. The parity check traces jcm's model step and
 records which functions of jcm, jax-rrtmgp, m7-jax and dinosaur run inside each term, and hashes
-each one's syntax tree without comments, docstrings, annotations and formatting, along with the
-module-level data it names. The hashes are in `jcm_metal/reference.lock.json`.
+each one's syntax tree without comments, docstrings, annotations and formatting. Names count by what
+they stand for: constants by value, and imports, partials and tables of functions by the statement
+that makes them. The hashes are in `jcm_metal/reference.lock.json`.
 
 **The lock is evidence.** Only `jcm-metal parity --write-lock` writes it, and only for mirrors that
 agreed with jcm in that run, alone and all together.
 
-**Parameters are nudged, one at a time.** `jcm-metal parameters` changes each numeric parameter of
-each term by a few percent and checks that the kernel's output moves as jcm's does. One that does not
-(a number typed into the Metal source), or that has no effect in the test world, is recorded as
-pinned, with its value: a model that sets it to something else runs that term as JAX.
+**What was compared is a configuration, not only code.** The lock also holds every parameter and
+option each term had in the comparison. A kernel may be right for those and wrong for others: a
+number typed into the Metal source, an option it ignores. So at run time a setting with another value
+makes the kernel step aside, unless it is known to follow. `jcm-metal parameters` finds that out for
+real-valued parameters: it changes each by a few percent and checks that the kernel's output moves as
+jcm's does. For the rest (options, level indices) the mirror can declare it, with a reason
+(`follows`). Tables and other arrays are not recorded; kernels read them through the jcm term.
 
 **A stale kernel steps aside.** At start-up the fingerprints are compared with the installed jcm,
-which takes a second or two and no tracing. A kernel whose reference changed is not used. That is
+which takes about a second and no tracing. A kernel whose reference changed is not used. That is
 the safe direction: the alternative, pinning an exact jcm version, would stop every user at each
 jcm release for changes that mostly do not matter, and would still say nothing about a jcm
 checked out from source. `JCM_METAL_STALE=warn` overrides it for development.
@@ -76,23 +81,29 @@ checked out from source. `JCM_METAL_STALE=warn` overrides it for development.
 `jcm_metal.emulator` compiles each kernel's own source as C++ and runs the thread grid on a CPU,
 with fibers for threadgroup barriers. JAX and MLX both run on the CPU too, so what is compared is
 the real loop with its real hand-offs. Each kernel runs by itself with the others as JAX, then all
-together, for one physics step and for a dozen steps of the run loop.
+together, for one physics step and for a dozen steps of the run loop. (One kernel at a time gets the
+single step only. The run loop's own options, such as observers and snapshots, are compared on a
+small model by the tests.)
 
 **What counts as agreeing is measured.** The physics is full of thresholds, and rounding tips
 some: disturb the inputs of jcm's own step in the last digit and hundreds of columns change in the
 third digit, a few altogether. A tolerance wide enough for that would hide a wrong coefficient. So
 jcm's step is repeated with disturbed inputs, and a kernel passes if no more columns stray than do
-then, and if the *mean* difference, in which rounding cancels, is as small as it is then: about
-1e-6 of the field. That catches a coefficient wrong in the fifth digit. A field that has to differ is
-declared on the mirror, with the reason (`not_compared`, `accepted`), and the lock repeats it.
+then, and if the *mean* difference, in which rounding cancels, is no larger than rounding makes it. At
+best that is 1e-5 of the field for a single step and 1e-4 for the dozen steps of the run loop, where
+rounding has time to grow: an error smaller than that is not seen. A kernel that needs others is
+compared with a step that has those and not itself, so that it cannot hide behind what they declare.
+A field that has to differ is declared on the mirror, with the reason (`not_compared`, `accepted`),
+and the lock repeats it.
 
-**jcm's development branch is checked nightly.** If a fingerprint changed and parity still holds,
-the lock is refreshed. If not, an issue says which kernel, which functions and which fields.
+**jcm's development branch is checked nightly.** If a fingerprint or a default changed and parity still
+holds, the lock is refreshed. If not, an issue says which kernel, which functions and which fields.
 
 **One kernel stepping aside must not mislead the others.** With every kernel in use, some keep
 results on the GPU and leave zeros in the diagnostics, knowing that only other kernels read them. As
-soon as one steps aside they all hand back complete fields (`Selection.complete`). The parity check
-runs the step without each kernel in turn to prove it.
+soon as one steps aside they all hand back complete fields (`Selection.complete`). The same goes when
+the model has a term without a kernel that was not there, or not the same, in the comparison. The
+parity check runs the step without each kernel in turn to prove it.
 
 ### What this does not catch
 
@@ -102,6 +113,12 @@ runs the step without each kernel in turn to prove it.
   kernel branch that never ran is neither compared nor fingerprinted.
 - Data files: a changed look-up table in a netCDF file is not source code. Kernels read such tables
   through the jcm term, so they get the new values.
+- A parameter changed on a physics object that has already run. jcm compiles the values of the first
+  run into its own loop and warns about such a change; the kernels keep their first values too.
+
+And one thing it catches too eagerly: physical constants are compared by their live value, so
+overriding one (`constants.grav=...`) makes the kernels that read it step aside. No check has shown
+that they follow it.
 
 ## Reusing this for another machine
 
@@ -116,11 +133,13 @@ appears, they should move into a package of their own.
 | | |
 |---|---|
 | `backend.py` | what jcm calls |
+| `mirrors.py` | this package's registry, and what its run loop asks of a mirror |
+| `cli.py` | the `jcm-metal` command |
 | `runtime.py` | the only module that knows the device: array transfer, kernel creation, emulation switch |
 | `loop/run.py` | the time loop: clock, forcing, averaging, carry |
 | `loop/staged.py` | one physics step |
 | `kernels/`, `radiation/` | mirrors (`x.py`) and their Metal source (`x_metal.py`) |
 | `dycore/` | the semi-Lagrangian step |
-| `mirror/` | registry, fingerprints, lock |
+| `mirror/` | registry, fingerprints, settings, lock |
 | `parity/` | test world and comparison |
 | `emulator/` | Metal on a CPU |
