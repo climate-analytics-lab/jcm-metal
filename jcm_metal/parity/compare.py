@@ -26,6 +26,8 @@ from typing import Any, Mapping, Sequence
 import jax
 import numpy as np
 
+from jcm_metal.mirror.registry import Accepted
+
 #: Difference, relative to a field's RMS, that counts as none.
 TOLERANCE = 1e-4
 #: Accepted multiple of what the disturbed runs do.
@@ -148,12 +150,12 @@ class Noise:
         return int(stray.sum()), float(bias / size) if size else 0.0
 
     def compare(self, result: Any, skip: Sequence[str] = (),
-                accepted_bias: Mapping[str, float] = MappingProxyType({}),
+                accepted: Mapping[str, Accepted] = MappingProxyType({}),
                 ) -> list[Field]:
         """Compare ``result`` with the reference; worst field first.
 
-        ``skip`` are patterns of field names to leave out, and ``accepted_bias``
-        raises the limit on the bias of those that match.
+        ``skip`` are patterns of field names to leave out, and ``accepted``
+        raises the limits of those that match.
         """
         found, fields = named(result), []
         for name, want in self.reference.items():
@@ -177,9 +179,12 @@ class Noise:
                     fields.append(Field(name, problem="NaN or inf in other places"))
                     continue
                 stray, bias = self._judge(difference, self.reach[name])
+                limits = [limit for pattern, limit in accepted.items()
+                          if fnmatch.fnmatch(name, pattern)]
                 fields.append(Field(
-                    name, stray, int(SPARE * len(difference[0])) + 2 * self.stray[name],
-                    bias, max(self.least_bias, self.margin * self.bias[name],
-                              *(limit for pattern, limit in accepted_bias.items()
-                                if fnmatch.fnmatch(name, pattern)))))
+                    name, stray,
+                    max([int(SPARE * len(difference[0])) + 2 * self.stray[name],
+                         *(limit.stray for limit in limits)]),
+                    bias, max([self.least_bias, self.margin * self.bias[name],
+                               *(limit.bias for limit in limits)])))
         return sorted(fields, key=lambda f: -f.severity)

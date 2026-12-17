@@ -30,6 +30,19 @@ from jcm_metal.mirror import lock as lock_module
 logger = logging.getLogger(__name__)
 
 
+@dataclasses.dataclass(frozen=True)
+class Accepted:
+    """A difference from jcm that a mirror declares to be rounding.
+
+    ``stray`` columns and a mean difference of ``bias`` are accepted where they
+    are more than the disturbed runs allow.
+    """
+
+    why: str
+    stray: int = 0
+    bias: float = 0.0
+
+
 class TermMirror:
     """A second implementation of one jcm ``PhysicsTerm`` class.
 
@@ -47,10 +60,10 @@ class TermMirror:
     #: Output fields this mirror leaves different on purpose, as patterns, with
     #: the reason. They are not compared while it is in use, and the lock says so.
     not_compared: ClassVar[dict[str, str]] = {}
-    #: Output fields whose float32 rounding all goes one way, as patterns, with
-    #: the accepted mean difference relative to the field's size and the reason.
-    #: Show that it is rounding first, by comparing both with jcm in float64.
-    accepted_bias: ClassVar[dict[str, tuple[float, str]]] = {}
+    #: Output fields, as patterns, where the kernel's rounding is larger than what
+    #: disturbed inputs do to jcm, with what is accepted instead and why. Show
+    #: that it is rounding first, by comparing both with jcm in float64.
+    accepted: ClassVar[dict[str, Accepted]] = {}
 
     def __init__(self, term: Any) -> None:
         self.term = term

@@ -43,8 +43,8 @@
    usually a coefficient. `parity --only A B` finds a fault in the hand-off between two kernels.
 
    If a difference is right, say so on the mirror, with the evidence. `not_compared` names
-   fields the kernel may leave different, such as a value nothing reads. `accepted_bias`
-   allows a mean difference that rounding does not average out; show that it is rounding by
+   fields the kernel may leave different, such as a value nothing reads. `accepted` raises
+   the limits of a field where the kernel only rounds more, or rounds one way; show that by
    comparing both sides with jcm in float64. Both are copied to the lock file.
 
 3. **Check that its parameters are read:** `jcm-metal parameters --only SimpleDrag` changes

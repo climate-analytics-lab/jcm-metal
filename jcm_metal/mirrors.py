@@ -7,7 +7,7 @@ from typing import Any, ClassVar
 
 from jcm_metal.mirror import registry as _registry
 from jcm_metal.mirror.lock import Lock
-from jcm_metal.mirror.registry import Registry, Selection
+from jcm_metal.mirror.registry import Accepted, Registry, Selection
 
 #: Environment variable holding the stale-mirror policy (``fallback``/``warn``).
 STALE_VARIABLE = "JCM_METAL_STALE"
@@ -91,4 +91,4 @@ def load_all() -> Registry:
     return REGISTRY
 
 
-__all__ = ["REGISTRY", "Selection", "TermMirror", "load_all", "register"]
+__all__ = ["REGISTRY", "Accepted", "Selection", "TermMirror", "load_all", "register"]

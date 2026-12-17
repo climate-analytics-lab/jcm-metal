@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+from jcm_metal.mirror.registry import Accepted
 from jcm_metal.parity.compare import Noise
 
 GRID = (64, 32)
@@ -97,3 +98,12 @@ def test_wider_limits_accept_more(world):
     assert _worst(Noise(_plume(x), runs, GRID), wrong).severity > 1
     wide = Noise(_plume(x), runs, GRID, margin=10.0, least_bias=1e-4)
     assert _worst(wide, wrong).severity <= 1
+
+
+def test_a_declared_difference_is_accepted_for_its_field_only(world):
+    x, noise, _ = world
+    wrong = _plume(x)
+    wrong["smooth"] = wrong["smooth"] * np.float32(1 + 5e-5)
+    declared = {"smo*": Accepted(bias=1e-4, why="a test")}
+    assert noise.compare(wrong, accepted=declared)[0].severity <= 1
+    assert noise.compare(wrong, accepted={"switched": declared["smo*"]})[0].severity > 1

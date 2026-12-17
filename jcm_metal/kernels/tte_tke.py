@@ -20,7 +20,7 @@ from jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion_types import (
 )
 from jcm_metal.kernels import tte_tke_metal
 from jcm_metal.loop.staged import accum_tracer_dq_mlx, get_col_diag_mlx, jax_to_mx
-from jcm_metal.mirrors import TermMirror, register
+from jcm_metal.mirrors import Accepted, TermMirror, register
 from jcm_metal.runtime import mx
 
 #: The closure kernel keeps one column's levels in registers.
@@ -48,8 +48,8 @@ class TteTkeVerticalDiffusionMirror(TermMirror):
     reference = ("jcm.physics.vertical_diffusion.tte_tke.vertical_diffusion:"
                  "TteTkeVerticalDiffusion")
     takes_pending_cloud_water = True
-    accepted_bias = {
-        "tendency.temperature": (5e-4, (
+    accepted = {
+        "tendency.temperature": Accepted(bias=5e-4, why=(
             "the heating is a small difference of energies of order 1000 K, so "
             "its rounding adds up: in float32 jcm is 5e-4 from its own float64, "
             "this kernel 1e-4")),

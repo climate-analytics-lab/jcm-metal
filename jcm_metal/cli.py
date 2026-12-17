@@ -129,9 +129,13 @@ def _write_lock(reference, errors) -> None:
         updates[name] = {**REGISTRY.lock.entries.get(name, {}), "reference": code}
         if name in errors:
             updates[name]["closest_to_failing"] = str(errors[name])
-            for declared in ("not_compared", "accepted_bias"):
+            mirror = reference.present[name]
+            for declared, value in (
+                    ("not_compared", mirror.not_compared),
+                    ("accepted", {field: dataclasses.asdict(limit) for field, limit
+                                  in mirror.accepted.items()})):
                 updates[name].pop(declared, None)
-                if value := getattr(reference.present[name], declared):
+                if value:
                     updates[name][declared] = value
     REGISTRY.lock.write(updates, compared_with=_versions())
     print(f"wrote {len(updates)} entries to {REGISTRY.lock.path}")

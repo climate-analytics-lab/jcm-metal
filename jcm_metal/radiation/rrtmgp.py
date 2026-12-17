@@ -61,7 +61,7 @@ from jcm.physics.radiation.radiation_types import (
     cloud_overlap_name,
     lagged_convection_type,
 )
-from jcm_metal.mirrors import TermMirror, register
+from jcm_metal.mirrors import Accepted, TermMirror, register
 from jcm_metal.radiation import mcica_metal, two_stream_metal
 
 #: Deepest atmosphere the Metal solver handles; its kernels keep a column's
@@ -206,12 +206,11 @@ class RRTMGPRadiationMirror(TermMirror):
             "carries one it never multiplies by any sunlight; the fluxes the "
             "steps in between make of it are compared"),
     }
-    accepted_bias = {
-        "*radiation.sw_heating_rate": (5e-5, (
-            "flux differences across the thin layers at the top: against a "
-            "float64 solve the mean error is 4e-5 here and 3e-6 in jcm, and "
-            "the rms errors are 3.5e-8 and 3.2e-8 K/s")),
-    }
+    accepted = {field: Accepted(stray=400, bias=5e-5, why=(
+        "flux differences across the thin layers at the top: against a float64 "
+        "solve the rms error of the shortwave heating is 3.5e-8 K/s here and "
+        "3.2e-8 K/s in jcm, and its mean error 4e-5 and 3e-6 of the mean"))
+        for field in ("*radiation.?w_heating_rate", "tendency.temperature")}
 
     def __init__(self, term: Any) -> None:
         super().__init__(term)

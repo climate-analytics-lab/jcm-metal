@@ -84,7 +84,7 @@ third digit, a few altogether. A tolerance wide enough for that would hide a wro
 jcm's step is repeated with disturbed inputs, and a kernel passes if no more columns stray than do
 then, and if the *mean* difference, in which rounding cancels, is as small as it is then: about
 1e-6 of the field. That catches a coefficient wrong in the fifth digit. A field that has to differ is
-declared on the mirror, with the reason (`not_compared`, `accepted_bias`), and the lock repeats it.
+declared on the mirror, with the reason (`not_compared`, `accepted`), and the lock repeats it.
 
 **jcm's development branch is checked nightly.** If a fingerprint changed and parity still holds,
 the lock is refreshed. If not, an issue says which kernel, which functions and which fields.

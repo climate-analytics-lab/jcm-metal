@@ -153,8 +153,8 @@ class Reference:
         used = [self.present[name] for name in self.with_needs(names)]
         return {
             "skip": [pattern for cls in used for pattern in cls.not_compared],
-            "accepted_bias": {pattern: limit for cls in used for pattern, (limit, _)
-                              in cls.accepted_bias.items()}}
+            "accepted": {pattern: limit for cls in used
+                         for pattern, limit in cls.accepted.items()}}
 
     def check_window(self, names: Iterable[str],
                      as_run: bool = False) -> list[Field]:
