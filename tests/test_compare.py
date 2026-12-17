@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from jcm_metal.mirror.registry import Accepted
-from jcm_metal.parity.compare import Noise
+from jcm_metal.parity.compare import BIAS, Noise
 
 GRID = (64, 32)
 
@@ -76,11 +76,8 @@ def test_a_shift_between_levels_is_a_bias(world):
     """Nothing is lost from the column, but it is in the wrong place."""
     x, noise, _ = world
     result = _plume(x)
-    moved = np.float32(3e-5) * result["smooth"][4]
-    result["smooth"][4] -= moved
-    result["smooth"][5] += moved
-    result["smooth"][8:20] *= np.float32(1.00003)
-    result["smooth"][20:32] *= np.float32(0.99997)
+    result["smooth"][8:20] *= np.float32(1 + 3 * BIAS)
+    result["smooth"][20:32] *= np.float32(1 - 3 * BIAS)
     worst = _worst(noise, result)
     assert worst.name == "smooth" and worst.stray == 0 and worst.severity > 1
 

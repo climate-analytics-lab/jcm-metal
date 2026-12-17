@@ -100,7 +100,7 @@ and the lock repeats it.
 holds, the lock is refreshed. If not, an issue says which kernel, which functions and which fields.
 
 **One kernel stepping aside must not mislead the others.** With every kernel in use, some keep
-results on the GPU and leave zeros in the diagnostics, knowing that only other kernels read them. As
+results on the GPU and leave NaNs in the diagnostics, knowing that only other kernels read them. As
 soon as one steps aside they all hand back complete fields (`Selection.complete`). The same goes when
 the model has a term without a kernel that was not there, or not the same, in the comparison. The
 parity check runs the step without each kernel in turn to prove it.
