@@ -505,10 +505,6 @@ class RRTMGPRadiationMirror(TermMirror):
                 clouds_in, vec_state.temperature, vec_state.temperature,
                 vec_state.temperature, params.cld_frac_min)
 
-        if "rad_step_int" not in mlx_ctx:
-            raise KeyError(
-                "the radiation mirror needs the host-side step counter "
-                "mlx_ctx['rad_step_int']")
         step = int(mlx_ctx["rad_step_int"])
         steps_per_call = int(round(interval / float(dt_seconds))) if interval > 0 else 1
         if steps_per_call > 0:

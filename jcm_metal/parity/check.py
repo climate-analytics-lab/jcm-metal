@@ -89,6 +89,10 @@ def compare(reference: Any, candidate: Any) -> list[Field]:
         if a.shape != b.shape:
             fields.append(Field(f"{name} ({b.shape}, not {a.shape})", np.inf, np.inf))
             continue
+        if a.dtype.kind not in "biuf":
+            if not np.array_equal(a, b):
+                fields.append(Field(f"{name} ({b}, not {a})", np.inf, np.inf))
+            continue
         a, b = a.astype(np.float64), b.astype(np.float64)
         finite = np.isfinite(a)
         if not np.array_equal(finite, np.isfinite(b)):

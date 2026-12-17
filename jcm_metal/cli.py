@@ -22,6 +22,8 @@ import os
 import sys
 from pathlib import Path
 
+import jax
+
 
 def _versions() -> dict[str, str]:
     """Return what the mirrors were compared with, for a reader of the lock."""
@@ -41,6 +43,10 @@ def parity(args: argparse.Namespace) -> int:
     """Run the parity check."""
     from jcm_metal.parity import check, world
 
+    if args.cache:
+        # jcm's step takes minutes to compile and is the same every time.
+        jax.config.update("jax_compilation_cache_dir", str(args.cache / "xla"))
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 5)
     print("building the test world ...", flush=True)
     built = world.build(cache_dir=args.cache)
     print("running jcm's own physics step ...", flush=True)

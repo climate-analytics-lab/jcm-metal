@@ -37,21 +37,23 @@ class MetalBackend:
 
     def run(self, model: Any, request: Any) -> tuple:
         """Integrate one window, returning what jcm's own loop returns."""
-        from jcm import provenance
-
         from jcm_metal.loop import run
-        from jcm_metal.mirrors import REGISTRY, load_all
+        from jcm_metal.mirrors import load_all
 
         load_all()
+        return run.run(model, request)
+
+    def run_facts(self, model: Any) -> dict[str, Any]:
+        """Say in the output file which of its terms came from a kernel."""
+        from jcm_metal.mirrors import REGISTRY
+
         selection = REGISTRY.select(model.physics)
-        # An output file must say which of its terms came from a kernel.
-        provenance.record_fact("jcm_metal", {
+        return {"jcm_metal": {
             "version": __version__,
             "emulated": runtime.emulating(),
             "kernels": sorted(m.name for m in selection.mirrors.values()),
             "run_as_jax": dict(sorted(selection.skipped.items())),
-        })
-        return run.run(model, request)
+        }}
 
     def prepare_chunk_io(self, model: Any, predictions: Any, run_state: Any,
                          *, checkpoint: bool) -> tuple:
