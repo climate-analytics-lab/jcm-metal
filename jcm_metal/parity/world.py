@@ -20,6 +20,14 @@ are replaced by arrays of the same layout, which go through the readers jcm's
 own forcing goes through (``ForcingData.from_dataset``, ``read_oxidant_vmr``
 and so on), so the forcing has the structure of jcm's. The world is spun up
 with :meth:`jcm.model.Model.run`, jcm's own loop.
+
+``tests/test_world.py`` runs the composition on the world and requires every
+term that has a mirror, and every branch it lists, to be active. One branch
+stays idle (:data:`IDLE_BRANCHES`): snow from convective precipitation
+reaching the surface. Convection over air below freezing stays shallow on this
+grid (the cold-air outbreaks of the world give shallow plumes, which do not
+precipitate), and deep plumes need a warm moist boundary layer whose freezing
+level lies above the ground, so their precipitation melts before it lands.
 """
 
 from __future__ import annotations
@@ -842,6 +850,12 @@ def _atmosphere(grid: _Grid, geo: _Geography, rng) -> _Atmosphere:
     low = np.clip((sigma - 0.85) / 0.15, 0.0, 1.0)
     temperature += 1.5 * convective * low
     temperature += g.noise(rng, 0.5) * troposphere
+    # Cold-air outbreaks off the east coasts of Asia and North America: air at
+    # 265-270 K in the lowest 2-3 km over water at 280-286 K. The surface
+    # fluxes make these columns convect, shallowly.
+    outbreak = np.clip(g.bump(145.0, 40.0, 24.0, 12.0) + g.bump(308.0, 50.0, 26.0, 13.0),
+                       0.0, 1.0)
+    temperature -= 26.0 * outbreak * np.clip((sigma - 0.5) / 0.5, 0.0, 1.0) ** 0.5
 
     # --- wind: subtropical westerly jets (stronger in the winter hemisphere),
     # trade easterlies, planetary waves, and the low-level trade convergence.
@@ -859,8 +873,25 @@ def _atmosphere(grid: _Grid, geo: _Geography, rng) -> _Atmosphere:
     u = u + g.noise(rng, 1.0) * aloft
     v = v + g.noise(rng, 1.0) * aloft
     # Surface drag: winds go to zero at the (orographic) surface.
+    inflow = np.clip(g.bump(160.0, 33.0, 16.0, 7.0) + g.bump(320.0, 38.0, 16.0, 7.0)
+                     + g.bump(100.0, 28.0, 14.0, 6.0), 0.0, 1.0)
+    u = u + 8.0 * inflow * np.clip(sigma - 0.5, 0.0, 1.0) * np.sin(3.0 * lon)
+    v = v + 10.0 * inflow * np.clip(sigma - 0.5, 0.0, 1.0)
     drag = 1.0 - 0.7 * np.clip((sigma - 0.9) / 0.1, 0.0, 1.0)
     u, v = u * drag, v * drag
+    # Strong surface winds over the dust sources (harmattan, shamal, Gobi and
+    # Australian westerlies): 10 m winds of 6-12 m/s after the spin-up, above the saltation
+    # threshold and, in places, above the 10 m/s switch of the dust scheme's
+    # soil texture. Weighted to the lowest 4 km: a shallower layer is spun down
+    # by surface friction within the spin-up.
+    low = np.clip((sigma - 0.55) / 0.45, 0.0, 1.0) ** 0.5
+    for lon0, lat0, wlon, wlat, du, dv in (
+            (5.0, 22.0, 40.0, 12.0, -24.0, -15.0), (50.0, 27.0, 18.0, 10.0, -20.0, -20.0),
+            (105.0, 42.0, 24.0, 9.0, 30.0, 4.0), (130.0, -26.0, 20.0, 10.0, 24.0, -7.0),
+            (80.0, 40.0, 14.0, 7.0, 26.0, 8.0), (285.0, -24.0, 14.0, 12.0, 22.0, 11.0)):
+        patch = g.bump(lon0, lat0, wlon, wlat) * low
+        u = u + du * patch
+        v = v + dv * patch
 
     # --- humidity: relative humidity falls from the boundary layer upwards,
     # is higher in the tropics and over the sea, and is high in the storm
@@ -882,7 +913,14 @@ def _atmosphere(grid: _Grid, geo: _Geography, rng) -> _Atmosphere:
         "deep": convective * np.clip(sigma - 0.15, 0.0, 1.0) ** 0.5,
     }
     cloudy = np.clip(sum(layers.values()), 0.0, 1.0)
-    rh = rh + (0.97 - rh) * cloudy * (1.0 - 0.0)
+    rh = rh + (0.97 - rh) * cloudy
+    # Saturated mid-troposphere (500-750 hPa) in warm-conveyor-belt regions: the
+    # environment of mid-level convection, which starts in moist air that is
+    # lifted without a surface connection.
+    conveyor = np.clip(g.bump(160.0, 33.0, 16.0, 7.0) + g.bump(320.0, 38.0, 16.0, 7.0)
+                       + g.bump(100.0, 28.0, 14.0, 6.0), 0.0, 1.0) \
+        * np.exp(-0.5 * (np.log(sigma / 0.62) / 0.18) ** 2)
+    rh = rh + (0.98 - rh) * conveyor
     rh = np.where(p > 15000.0, np.clip(rh, 0.02, 0.99), 0.0)
     q = np.where(p > 15000.0, rh * saturation, 3.0e-6)
     q = np.clip(q, 3.0e-6, 0.035)
@@ -1030,6 +1068,16 @@ def _checkpoint_path(cache_dir: Path, spin_up_steps: int) -> Path:
     return Path(cache_dir) / f"parity_world_{_code_version()}_{spin_up_steps}steps.nc"
 
 
+#: Branches of terms that this world cannot exercise, by ``(term, branch)``,
+#: with the reason. ``tests/test_world.py`` expects every other branch to be
+#: active.
+IDLE_BRANCHES: dict[tuple[str, str], str] = {
+    ("tiedtke_convection", "convective snow at the surface"):
+        "convection in sub-freezing air stays shallow on the T21 grid and deep "
+        "plumes melt their snow before the surface",
+}
+
+
 def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -> World:
     """Build the test world: model, forcing and the state after ``spin_up_steps`` steps.
 
@@ -1038,13 +1086,11 @@ def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -
     ``cache_dir`` the run state is saved with jcm's checkpoint functions under a
     name that carries a hash of this file and of the jcm code, and reused.
 
-    The step after the spin-up is a radiation step when ``spin_up_steps`` is a
-    multiple of the radiation cadence (10 steps); other lengths run on until it
-    is.
+    The spin-up is rounded up to a multiple of the radiation cadence so that
+    the step after it solves radiation (:func:`is_radiation_step`).
     """
     from jcm.checkpoint import load_checkpoint, save_checkpoint
 
-    steps = _round_to_radiation_step(spin_up_steps)
     with tempfile.TemporaryDirectory(prefix="parity_world_") as scratch:
         # M7-JAX turns x64 on when its term is built; the world runs float32
         # as the Metal path does, so the term is told so.
@@ -1055,6 +1101,7 @@ def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -
         if jax.config.jax_enable_x64:
             raise RuntimeError("the world needs float32 (jax_enable_x64 is on)")
 
+        steps = _round_up_to_cadence(spin_up_steps, radiation_cadence(model))
         path = _checkpoint_path(cache_dir, steps) if cache_dir is not None else None
         if path is not None and path.exists():
             model.bootstrap_state()
@@ -1071,10 +1118,30 @@ def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -
         return world
 
 
-def _round_to_radiation_step(steps: int) -> int:
-    """Smallest multiple of the radiation cadence that is at least ``steps``."""
-    every = 10  # radiation_interval (7200 s) / dt (720 s)
-    return max(every, -(-int(steps) // every) * every)
+def _radiation_term(model):
+    return next(t for t in model.physics.terms if t.name == "rrtmgp_radiation")
+
+
+def radiation_cadence(model) -> int:
+    """Steps between radiation solves: ``round(radiation_interval / dt)``."""
+    interval = float(_radiation_term(model).params.get_value().radiation_interval)
+    return max(1, round(interval / float(model.dt_si.m))) if interval > 0 else 1
+
+
+def _round_up_to_cadence(steps: int, cadence: int) -> int:
+    """Smallest multiple of ``cadence`` that is at least ``steps`` (and at least one)."""
+    return max(cadence, -(-int(steps) // cadence) * cadence)
+
+
+def is_radiation_step(world: World) -> bool:
+    """Whether the step :func:`physics_inputs` describes solves radiation.
+
+    The radiation term solves when its own step counter, carried in
+    ``RadiationData.step``, is a multiple of the cadence; other steps reuse the
+    last solve, which would leave the radiation kernel untested.
+    """
+    step = int(world.run_state.physics["radiation"].step)
+    return step % radiation_cadence(world.model) == 0
 
 
 def physics_inputs(world: World) -> dict[str, Any]:
@@ -1091,5 +1158,11 @@ def physics_inputs(world: World) -> dict[str, Any]:
     state = verify_state(model.dycore.to_physics_state(run_state.dynamics))
     forcing = world.forcing.select(
         DateData(run_state.time, run_state.step, float(model.dt_si.m)))
+    carry = run_state.physics
+    if model._dycore_field_names:
+        # Fields the dycore hands the physics each step (omega, ...), under the
+        # plumbing key the model's own step uses.
+        carry = {**carry, "_dycore_fields": model.dycore.physics_fields(
+            run_state.dynamics, model.dycore.to_physics_state(run_state.dynamics))}
     return {"state": state, "forcing": forcing, "terrain": model.terrain,
-            "prev_physics_data": run_state.physics}
+            "prev_physics_data": carry}
