@@ -9,13 +9,14 @@ leaves everything else to jcm. It is a **prototype**, and also a worked example 
 how a package can optimise jcm for one machine without forking it.
 
 ```bash
-pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@feat/run-backends"
+pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@dev"
 pip install git+https://github.com/climate-analytics-lab/jcm-metal
 python -m jcm.main +configuration=t63-echam-jam
 ```
 
-The first line is needed until jcm has the hook this package plugs into
-([jax-gcm#1291](https://github.com/climate-analytics-lab/jax-gcm/pull/1291)).
+The first line installs jcm's development branch. This package plugs into
+[`jcm.run_backends`](https://github.com/climate-analytics-lab/jax-gcm/blob/dev/docs/source/design/run_backends.md),
+which no release up to 3.1.0 has: with one of those it does nothing.
 
 Installing is all there is to do: jcm finds the package through an entry point and
 uses it when it supports the model and the machine. `run.backend=jax` turns it off,

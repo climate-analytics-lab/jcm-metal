@@ -22,8 +22,11 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib.metadata
+import importlib.util
+import json
 import logging
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -44,8 +47,34 @@ def _versions() -> dict[str, str]:
         try:
             found[package] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
-            found[package] = "not installed as a distribution"
+            found[package] = "source tree"
+        # jcm's version number is the same for months of its development.
+        commit = _commit(package, distribution)
+        if commit:
+            found[package] += f", commit {commit}"
     return found
+
+
+def _commit(package: str, distribution: str) -> str | None:
+    """Return the git commit ``package`` is imported or was installed from."""
+    module = Path(importlib.util.find_spec(package).origin)
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(module.parent), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    try:
+        # Not the commit of a repository that merely contains the environment.
+        git("ls-files", "--error-unmatch", module.name)
+        return git("rev-parse", "HEAD")
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    try:
+        source = importlib.metadata.distribution(distribution).read_text(
+            "direct_url.json")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return json.loads(source or "{}").get("vcs_info", {}).get("commit_id")
 
 
 def parity(args: argparse.Namespace) -> int:

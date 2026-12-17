@@ -1,6 +1,6 @@
 {
  "compared_with": {
-  "jcm": "not installed as a distribution",
+  "jcm": "source tree, commit fc55cfeaf0971873bf40b1b21e976c5ee3fcbea5",
   "rrtmgp": "0.9.0",
   "m7_jax": "0.2.0",
   "dinosaur": "1.5.1"
