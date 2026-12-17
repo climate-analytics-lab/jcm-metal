@@ -61,7 +61,8 @@ Derivatives, sharded runs and other compositions use jcm's own loop.
   `t63-echam-jam` at 106 simulated days per hour on a 10-core Apple M4, against 2.3 for
   jcm's own loop on the same GPU and 1.6 on its CPU. Nor has the emulator been compared
   with a real Apple GPU ([jax-gcm#1288](https://github.com/climate-analytics-lab/jax-gcm/issues/1288)).
-- `jcm-ref.txt` names the jcm commit this version was compared with.
+- `compared-with.txt` has the jcm commit and the library versions this version was compared
+  with, as pip requirements. With others some kernels may step aside.
 
 On a Mac, first run `jcm-metal parity`, which then uses the real kernels, and after that
 jcm's `tools/benchmark.py --preset t63-echam-jam --f32 --gpu 0 --days 6`.

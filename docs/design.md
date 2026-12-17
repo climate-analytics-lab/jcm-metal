@@ -98,6 +98,16 @@ and the lock repeats it.
 
 **jcm's development branch is checked nightly.** If a fingerprint or a default changed and parity still
 holds, the lock is refreshed. If not, an issue says which kernel, which functions and which fields.
+A new release of jax-rrtmgp, m7-jax or dinosaur is treated the same way. `compared-with.txt` keeps
+the versions of the last comparison, and ordinary CI installs those, so that a change elsewhere
+does not fail a push here.
+
+**A trial on a real change.** [jax-gcm#1287](https://github.com/climate-analytics-lab/jax-gcm/pull/1287)
+(gradient robustness, 22 source files) is the first change of jcm that kernels here had to cope with.
+Against a lock from before it, `status` named the four kernels whose code it touched (convection,
+two-moment clouds, M7, aerosol optics) with the functions, and the two options it added to the clouds
+that change results. No other kernel was named because of it. Parity then held for all of them without a change to a
+kernel, as it should for a change that at default settings is about derivatives only.
 
 **One kernel stepping aside must not mislead the others.** With every kernel in use, some keep
 results on the GPU and leave NaNs in the diagnostics, knowing that only other kernels read them. As

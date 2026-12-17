@@ -252,6 +252,8 @@ def status(args: argparse.Namespace) -> int:
             continue
         # One that is not in the test world has nothing to become stale.
         stale += changed is not None or name in terms
+    if stale:
+        print(f"compared with {registry.lock.compared_with}\ninstalled     {_versions()}")
     return 1 if stale else 0
 
 

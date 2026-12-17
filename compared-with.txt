@@ -1,0 +1,7 @@
+# What jcm_metal/reference.lock.json was last compared with, as pip requirements:
+# with these installed, every kernel is in use. CI installs them; the nightly
+# job moves on to jcm's development branch and the newest libraries.
+jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@504390a2e1c1596184f2a0eb0387e6c83511a6b4
+jax-rrtmgp==0.9.0
+m7-jax==0.2.0
+dinosaur==1.5.1

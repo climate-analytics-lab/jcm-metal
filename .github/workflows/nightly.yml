@@ -53,7 +53,12 @@ jobs:
         if: steps.status.outputs.stale == 'true'
         run: |
           if git diff --quiet jcm_metal/reference.lock.json; then exit 0; fi
-          echo "${{ steps.jcm.outputs.sha }}" > jcm-ref.txt
+          {
+            grep '^#' compared-with.txt
+            echo "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@${{ steps.jcm.outputs.sha }}"
+            pip freeze | grep -E '^(jax-rrtmgp|m7-jax|dinosaur)=='
+          } > new.txt
+          mv new.txt compared-with.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "Lock: compared with jcm ${{ steps.jcm.outputs.sha }}"

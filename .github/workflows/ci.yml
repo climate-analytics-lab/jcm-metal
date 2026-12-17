@@ -40,16 +40,16 @@ jobs:
           cache: pip
           cache-dependency-path: |
             pyproject.toml
-            jcm-ref.txt
+            compared-with.txt
       # The compiled kernels, the test world and jcm's compiled step. All are
       # looked up by what they were made from, so an old one is never wrong.
       - uses: actions/cache@v4
         with:
           path: .cache
-          key: ${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('jcm-ref.txt') }}-${{ github.sha }}
+          key: ${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('compared-with.txt') }}-${{ github.sha }}
           restore-keys: |
-            ${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('jcm-ref.txt') }}-
-      # jcm-ref.txt names the jcm commit the lock file was written against.
-      - run: pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@$(cat jcm-ref.txt)"
+            ${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('compared-with.txt') }}-
+      # The jcm commit and library versions the lock file was written against.
+      - run: pip install -r compared-with.txt
       - run: pip install -e ".[test]"
       - run: ${{ matrix.run }}

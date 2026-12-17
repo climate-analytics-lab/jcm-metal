@@ -49,6 +49,13 @@ class Lock:
                              if self.path.exists() else {})
         return self._entries
 
+    @property
+    def compared_with(self) -> Any:
+        """What the last writer said the mirrors were compared with."""
+        if not self.path.exists():
+            return None
+        return json.loads(self.path.read_text()).get("compared_with")
+
     def changed(self, name: str) -> tuple[str, ...] | None:
         """Return the jcm names that differ from ``name``'s entry.
 
