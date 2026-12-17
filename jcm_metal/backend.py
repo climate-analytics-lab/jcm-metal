@@ -48,12 +48,15 @@ class MetalBackend:
         from jcm_metal.mirrors import REGISTRY
 
         selection = REGISTRY.select(model.physics)
-        return {"jcm_metal": {
+        facts = {
             "version": __version__,
             "emulated": runtime.emulating(),
             "kernels": sorted(m.name for m in selection.mirrors.values()),
             "run_as_jax": dict(sorted(selection.skipped.items())),
-        }}
+        }
+        if selection.unfamiliar:
+            facts["not_seen_in_parity_check"] = dict(selection.unfamiliar)
+        return {"jcm_metal": facts}
 
     def prepare_chunk_io(self, model: Any, predictions: Any, run_state: Any,
                          *, checkpoint: bool) -> tuple:

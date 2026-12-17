@@ -133,6 +133,7 @@ class HamLutOpticsMirror(TermMirror):
 
     reference = ("jcm.physics.aerosol.jam.optics.ham_lut_optics_term:"
                  "HamLutOpticsTerm")
+    follows = {"_radiation_interval_s": "sets how many steps share one result"}
 
     def __init__(self, term):
         super().__init__(term)

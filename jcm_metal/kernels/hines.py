@@ -50,6 +50,7 @@ class HinesGwdMirror(TermMirror):
     """
 
     reference = "jcm.physics.gravity_waves.hines.hines:HinesGwd"
+    follows = {"launch_level": "level of the grid, handed to the kernel"}
 
     def __init__(self, term):
         super().__init__(term)

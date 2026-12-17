@@ -199,6 +199,9 @@ class RRTMGPRadiationMirror(TermMirror):
     """
 
     reference = "jcm.physics.radiation.rrtmgp:RRTMGPRadiation"
+    follows = {"params.defaults_truncation": (
+        "names the resolution whose defaults were filled in; the values "
+        "themselves are followed")}
     not_compared = {
         "*radiation.*_trans": (
             "columns that stay dark until the next solve are left out of the "

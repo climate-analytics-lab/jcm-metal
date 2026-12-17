@@ -44,6 +44,10 @@ class Lohmann2MMicrophysicsMirror(TermMirror):
 
     reference = "jcm.physics.clouds.lohmann_2m.scheme:Lohmann2MMicrophysics"
     needs = ("HamActivation", "IceNucleation")
+    follows = {
+        "params.defaults_truncation": "names the resolution whose defaults were "
+                                      "filled in; the values themselves are followed",
+        "_inversion_range": "levels of the grid, handed to the kernel"}
     takes_pending_cloud_water = True
 
     def __init__(self, term):

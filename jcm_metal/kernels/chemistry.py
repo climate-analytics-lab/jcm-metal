@@ -179,7 +179,8 @@ class PrescribedOxidantsMirror(_ChemistryMirror):
             prev = out3d.get("oxidants")
             out3d["oxidants"] = ox_mx if prev is None else (prev + ox_mx)
             placeholder = mlx_ctx.get("mlx_out3d_placeholders", {}).get("cld_3d")
-            if placeholder is not None:
+            if (placeholder is not None
+                    and not mlx_ctx.get("materialize_final_carry", False)):
                 field = OxidantField(oh=placeholder, no3=placeholder,
                                      o3=placeholder, h2o2=placeholder)
                 return acc_u, acc_v, acc_t, acc_q, acc_tr_mx, {

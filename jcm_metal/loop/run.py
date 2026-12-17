@@ -114,6 +114,13 @@ def _ensure_mlx_cache_limit() -> None:
                            int(2.25 * 1024 * 1024 * 1024)))
 
 
+#: What a run can ask for, as far as this loop knows.
+_REQUEST_FIELDS = frozenset({
+    "initial_state", "initial_physics_state", "initial_time", "initial_step",
+    "forcing", "save_interval", "total_time", "output_averages", "observer_xs",
+    "snapshot_stride", "snapshot_fields", "output_selection"})
+
+
 def unsupported_reason(model: Any, request: Any) -> str | None:
     """Return why the Metal loop cannot integrate ``request``, or ``None`` if it can.
 
@@ -129,6 +136,10 @@ def unsupported_reason(model: Any, request: Any) -> str | None:
     from jcm.physics.composable_physics import ComposablePhysics
     from jcm.physics.physics_term import PhysicsTerm
 
+    fields = {f.name for f in dataclasses.fields(request)}
+    if fields != _REQUEST_FIELDS:
+        return ("this jcm asks for something the Metal loop does not know: "
+                f"{', '.join(sorted(fields ^ _REQUEST_FIELDS))}")
     dycore, physics = model.dycore, model.physics
     if not isinstance(dycore, DinosaurDycore):
         return f"the model's dycore is {type(dycore).__name__}, not the Dinosaur dycore"
@@ -699,6 +710,13 @@ def _apply_mlx_out3d_accum(
             out["freezing_aerosol"] = dataclasses.replace(cur_fa, **fa_repl)
         if papnx_avg is not None and "cirrus_aerosol_number" in out:
             out["cirrus_aerosol_number"] = papnx_avg
+
+    jam_mx = mean_mx.get("jam")
+    if jam_mx is not None and out.get("_jam_state") is not None:
+        from jcm_metal.kernels.m7 import unpack_state
+
+        out["_jam_state"] = unpack_state(
+            jax.device_put(np.array(jam_mx, copy=False), mps_dev))
 
     cld_mx = mean_mx.get("cld_tail")
     if cld_mx is not None:
@@ -1653,11 +1671,7 @@ def run(model: Any, request: Any) -> tuple:
 
 
 def _integrate(model: Any, request: Any) -> tuple:
-    from jcm.model import (
-        _compile_signature,
-        _datetime_pair,
-        _first_compiled_params,
-    )
+    from jcm.model import _datetime_pair
 
     (initial_state, initial_physics_state, initial_time, initial_step, forcing,
      save_interval, total_time, output_averages, observer_xs, snapshot_stride,
@@ -1828,13 +1842,15 @@ def _integrate(model: Any, request: Any) -> tuple:
     mlx_out3d_placeholders: dict[str, Any] | None = None
     mlx_ph_ids: frozenset[int] = frozenset()
     if use_mlx_out3d_defer:
+        from jcm.physics.aerosol.jam.jam_state import JamAerosolState
         from jcm.physics.clouds.lohmann_2m.types import (
             HeterogeneousFreezingAerosol,
         )
 
         ph_3d = jnp.zeros_like(z_col)
         ph_1d = jnp.zeros_like(z_col[0])
-        mlx_ph_ids = frozenset({id(ph_3d), id(ph_1d)})
+        ph_jam = jnp.zeros((1,), dtype=z_col.dtype)
+        mlx_ph_ids = frozenset({id(ph_3d), id(ph_1d), id(ph_jam)})
         mlx_out3d_placeholders = {
             "cld_3d": ph_3d,
             "cld_1d": ph_1d,
@@ -1842,6 +1858,8 @@ def _integrate(model: Any, request: Any) -> tuple:
                 *(ph_3d for _ in range(8))
             ),
             "cirrus_aerosol_number": ph_3d,
+            "jam_state": JamAerosolState(**{
+                f.name: ph_jam for f in dataclasses.fields(JamAerosolState)}),
         }
 
     global_step_idx = 0
@@ -2214,16 +2232,6 @@ def _integrate(model: Any, request: Any) -> tuple:
         if have_snapshots
         else {}
     )
-
-    if model._traced_params is None:
-        try:
-            model._traced_params = _first_compiled_params(
-                model.physics, _compile_signature(model), record=True
-            )
-        except Exception:  # noqa: BLE001 — provenance never fails a run
-            logger.warning(
-                "provenance: parameter capture failed", exc_info=True)
-            model._traced_params = {}
 
     # JAX dispatches asynchronously; the caller times the chunk by when this
     # returns, so wait for the last frame (the queue is in order).

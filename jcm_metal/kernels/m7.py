@@ -89,7 +89,8 @@ def unsupported_population(spec: Any) -> str | None:
 
 
 @jax.jit
-def _jam_unpack(jam_6x7):
+def unpack_state(jam_6x7):
+    """Return ``jam_mx``, as a JAX array, as jcm's ``_jam_state``."""
     return JamAerosolState(
         r_dry=jam_6x7[0], r_wet=jam_6x7[1], rho=jam_6x7[2],
         kappa=jam_6x7[3], mass=jam_6x7[4], number=jam_6x7[5])
@@ -102,23 +103,21 @@ def _jam_ice_only_unpack(jam_2x7):
         r_dry=z, r_wet=jam_2x7[0], rho=z, kappa=z, mass=z, number=jam_2x7[1])
 
 
-@jax.jit
-def _jam_empty(temp_ref):
-    z = jnp.zeros((1,), dtype=temp_ref.dtype)
-    return JamAerosolState(r_dry=z, r_wet=z, rho=z, kappa=z, mass=z, number=z)
-
-
 @register
 class M7JaxMicrophysicsMirror(TermMirror):
     """The whole M7 step on the GPU: unit conversions, core and tendencies.
 
-    Fills ``mlx_ctx["jam_mx"]``. ``_jam_state`` goes back to JAX only as far as
-    the terms that run as jcm's own code read it: nothing, the wet radius and
-    number for ``jam_ice_nucleation`` alone, or the whole state.
+    Fills ``mlx_ctx["jam_mx"]``. jcm writes ``_jam_state`` to its output. Where
+    the run loop averages output on the GPU the state is added up there, and
+    each step gives JAX only what terms that run as jcm's own code read:
+    nothing, or the wet radius and number for ``jam_ice_nucleation`` alone.
+    Everywhere else, and on the last step, JAX gets the whole state.
     """
 
     reference = ("jcm.physics.aerosol.jam.microphysics.m7_jax:"
                  "M7JaxMicrophysics")
+    follows = {field: "size or range of a table, handed over with the table"
+               for field in ("_kappa_bounds", "_kappa_dims", "_kazil_strides")}
     accepted = {field: Accepted(stray=400, bias=2e-4, why=(
         "jcm's own float32 error: against M7 in float64 the rms error of these "
         "tendencies is 6e-5 to 1e-3 in jcm and 3e-6 to 4e-5 here, and no "
@@ -311,8 +310,14 @@ class M7JaxMicrophysicsMirror(TermMirror):
         stale_in_jax.update((*aer_idx, h2_idx))
         mlx_ctx["jam_mx"] = jam_mx
         jam_readers = mlx_ctx.get("jam_jax_readers")
+        averages = mlx_ctx.get("mlx_out3d_accum")
+        if averages is not None:
+            averages["jam"] = (
+                averages["jam"] + jam_mx if "jam" in averages else jam_mx)
+        if averages is None or mlx_ctx.get("materialize_final_carry", False):
+            jam_readers = None
         if jam_readers == ():
-            jam_state = _jam_empty(vec_state.temperature)
+            jam_state = mlx_ctx["mlx_out3d_placeholders"]["jam_state"]
         elif jam_readers == ("jam_ice_nucleation",):
             jam_sub_mx = mx.stack([jam_mx[1], jam_mx[5]], axis=0)
             mx.eval(acc_tr_mx, jam_mx, jam_sub_mx)
@@ -320,7 +325,7 @@ class M7JaxMicrophysicsMirror(TermMirror):
                 jax.device_put(np.array(jam_sub_mx, copy=False), mps_dev))
         else:
             mx.eval(acc_tr_mx, jam_mx)
-            jam_state = _jam_unpack(
+            jam_state = unpack_state(
                 jax.device_put(np.array(jam_mx, copy=False), mps_dev))
         return (acc_u, acc_v, acc_t, acc_q, acc_tr_mx,
                 {**dyn_diag, "_jam_state": jam_state})

@@ -60,7 +60,8 @@ class IceNucleationMirror(TermMirror):
             rho_mx = mx.array(np.array(dyn_diag["air_density"], copy=False))
             mlx_ctx["air_density_mx"] = rho_mx
         mlx_out3d_accum = mlx_ctx.get("mlx_out3d_accum")
-        defer_out = mlx_out3d_accum is not None
+        defer_out = (mlx_out3d_accum is not None
+                     and not mlx_ctx.get("materialize_final_carry", False))
 
         out_ice_mx, fa, papnx = ice_nuc_metal.run_ice_nucleation_mlx(
             spec=spec,
@@ -79,10 +80,11 @@ class IceNucleationMirror(TermMirror):
             skip_jax_unpack=defer_out,
         )
         mlx_ctx["ice_nuc_mx"] = out_ice_mx
-        if defer_out:
+        if mlx_out3d_accum is not None:
             prev_acc = mlx_out3d_accum.get("ice_nuc")
             mlx_out3d_accum["ice_nuc"] = (
                 out_ice_mx if prev_acc is None else (prev_acc + out_ice_mx))
+        if defer_out:
             ph = mlx_ctx.get("mlx_out3d_placeholders", {})
             fa_ph = ph.get("freezing_aerosol") or dyn_diag.get("freezing_aerosol")
             out_diag = {**dyn_diag, "freezing_aerosol": fa_ph}

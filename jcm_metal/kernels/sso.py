@@ -30,6 +30,7 @@ class LottMillerSsoMirror(TermMirror):
 
     reference = "jcm.physics.gravity_waves.sso.lott_miller:LottMillerSso"
     takes_pending_gravity_waves = True
+    follows = {"_nktopg": "level of the grid, handed to the kernel"}
 
     def __init__(self, term):
         super().__init__(term)
