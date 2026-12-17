@@ -10,13 +10,11 @@ from __future__ import annotations
 
 from typing import Any
 
-import jax
 import numpy as np
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
-_KERNEL_CACHE: dict[int, Any] = {}
+_KERNEL_CACHE: dict[tuple[int, float], Any] = {}
 
 _HEADER = r"""
 #include <metal_stdlib>
@@ -25,20 +23,13 @@ using namespace metal;
 
 
 
-def _as_f32_mx(x: Any):
-    if isinstance(x, mx.array):
-        return x if x.dtype == mx.float32 else x.astype(mx.float32)
-    arr = np.array(x, copy=False)
-    if arr.flags.c_contiguous and arr.dtype == np.float32:
-        return mx.from_dlpack(arr)
-    if arr.dtype != np.float32:
-        arr = arr.astype(np.float32)
-    return mx.array(arr)
+def get_tracer_vdiff_kernel(nlev: int, dm_floor: float):
+    """Compile (or fetch cached) the Thomas solver for `nlev` levels.
 
-
-def get_tracer_vdiff_kernel(nlev: int):
-    """Compile (or fetch cached) coalesced Thomas tridiagonal solver for `nlev`."""
-    kern = _KERNEL_CACHE.get(nlev)
+    ``dm_floor`` [kg m-2] is the floor under a layer's air mass, as jcm's
+    ``diffuse_tracers_implicit`` applies it.
+    """
+    kern = _KERNEL_CACHE.get((nlev, dm_floor))
     if kern is not None:
         return kern
 
@@ -80,7 +71,7 @@ def get_tracer_vdiff_kernel(nlev: int):
                 float dz_int = 0.5f * (dz_curr + dz_next);
                 g_dn = rho_int * kh_k / dz_int;
             }}
-            float dm_safe = max(rho_curr * dz_curr, 1.0e-3f);
+            float dm_safe = max(rho_curr * dz_curr, {dm_floor!r}f);
             float alpha = dt * g_up / dm_safe;
             float gamma = dt * g_dn / dm_safe;
             float a_k = -alpha;
@@ -121,14 +112,14 @@ def get_tracer_vdiff_kernel(nlev: int):
         header=_HEADER,
         source=src,
     )
-    _KERNEL_CACHE[nlev] = kern
+    _KERNEL_CACHE[(nlev, dm_floor)] = kern
     return kern
 
 
-def run_tracer_vdiff_mlx(q_mx: Any, env_mx: Any, params_mx: Any):
+def run_tracer_vdiff_mlx(q_mx: Any, env_mx: Any, params_mx: Any, dm_floor: float):
     """Run the Thomas tridiagonal solver on MLX arrays, returning `dq_mx`."""
     ntr, nlev, ncols = q_mx.shape
-    kern = get_tracer_vdiff_kernel(int(nlev))
+    kern = get_tracer_vdiff_kernel(int(nlev), dm_floor)
     dims_mx = mx.array(np.array([ncols, ntr], dtype=np.int32))
     tg_x = 128 if ncols >= 128 else 32
     gx = ((ncols + tg_x - 1) // tg_x) * tg_x
@@ -140,12 +131,3 @@ def run_tracer_vdiff_mlx(q_mx: Any, env_mx: Any, params_mx: Any):
         output_dtypes=[mx.float32],
     )
     return dq_mx
-
-
-def run_tracer_vdiff_metal(q_in: Any, env_in: Any, params_f: Any):
-    """Run `TracerVerticalDiffusion` on Metal and return a JAX MPS `(K, nlev, ncols)` array."""
-    dq_mx = run_tracer_vdiff_mlx(
-        _as_f32_mx(q_in), _as_f32_mx(env_in), _as_f32_mx(params_f)
-    )
-    mx.eval(dq_mx)
-    return jax.device_put(np.asarray(dq_mx), runtime.device())

@@ -1,23 +1,30 @@
-"""Concrete Apple Silicon Metal execution loop for ``Model``.
+"""The Metal run loop: ``Model``'s integration with the dycore and tracers on MLX.
 
-Executes the operator-split time-integration loop on concrete ``float32``
-arrays when ``jax.default_backend() == "mps"`` and ``model.physics`` uses
-staged Metal kernels, avoiding monolithic whole-scan StableHLO compilation
-while preserving identical clock, carry, averaging, snapshot, observer, and
-output-selection semantics to ``Model._run_from_state``.
+:func:`run` integrates a window exactly as ``Model._run_from_state`` does (same
+clock, forcing selection, averaging, snapshots, observers, carry, positivity
+limiter and post-physics anchor, same return value), but as a Python loop over
+steps instead of one compiled ``lax.scan``. Each step keeps the semi-Lagrangian
+tracers in MLX memory from one kernel to the next: the physics mirrors
+(:mod:`jcm_metal.mirrors`) and the dycore step (:mod:`jcm_metal.dycore.sl_fast`)
+read and write them there, and only what a JAX block or an output reads is
+copied to JAX. Terms without a mirror run as JAX blocks inside
+:func:`jcm_metal.loop.staged.compute_tendencies`.
+
+:func:`unsupported_reason` says which models this applies to; a model it
+declines runs on jcm's own loop.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from functools import partial
 import logging
+import sys
 from typing import Any
 import weakref
 
 import jax
 import jax.numpy as jnp
-from jax.tree_util import tree_flatten, tree_map
+from jax.tree_util import tree_flatten, tree_map, tree_structure
 import jax_datetime as jdt
 import numpy as np
 
@@ -39,11 +46,6 @@ from jcm.output_selection import (
     make_physics_pruner,
     select_dynamics,
 )
-from jcm_metal.loop.staged import (
-    compute_tendencies_columns_mps,
-    get_needed_state_tr_indices,
-    has_mps_metal_terms,
-)
 from jcm.physics_interface import (
     POST_PHYSICS_STATE_KEY,
     _ICE_WATER_TRACERS,
@@ -51,32 +53,39 @@ from jcm.physics_interface import (
     _NON_NEGATIVE_TRACERS,
     _WATER_MASS_TRACERS,
     PhysicsState,
-    finalize_physics_tendencies_and_carry,
-    record_post_physics_anchor,
-    verify_state,
 )
-from jcm.utils import has_tracer
+
+from jcm_metal import runtime
+from jcm_metal.dycore import sl_fast, sl_metal
+from jcm_metal.loop.staged import (
+    compute_tendencies,
+    get_needed_state_tr_indices,
+)
+from jcm_metal.mirrors import REGISTRY
+from jcm_metal.runtime import mx
 
 logger = logging.getLogger(__name__)
 
-# Per-model jitted closures. The builders read the model through
-# ``weakref.proxy`` once their entry is keyed: a closure holding the model
-# itself would keep its own key alive, and the entry (with every compiled
-# function and table it captures) would outlive the model.
-_MODEL_BRIDGE_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_MODEL_MLX_LOOP_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_MODEL_EMPTY_DIAG_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_MODEL_FRAME_FN_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+#: Python's thread switch interval while :func:`run` integrates. The chunk
+#: runner writes the previous chunk's netCDF on another thread, and with the
+#: default 5 ms a thread that holds the GIL through long stretches of Python
+#: (the writer) leaves the integration thread, which dispatches kernels in short
+#: Python steps, waiting for it between dispatches.
+_SWITCH_INTERVAL = 0.0002
+
+# Jitted helpers keyed by what their trace depends on (shapes and flags, never
+# a model), so they are shared by every run.
+_DIAG_FLUSH_JIT_CACHE: dict[tuple, Any] = {}
+_DIAG_FINAL_JIT_CACHE: dict[tuple, Any] = {}
+_STEP_FORCING_JIT_CACHE: dict[int, Any] = {}
+_BRACKET_SLICE_JIT_CACHE: dict[tuple[int, int], Any] = {}
+_UNPACK_SLICES_CACHE: dict[int, Any] = {}
 # The selector of the most recent forcing, as ``(weakref(forcing), dt_seconds,
 # work_dtype, selector)``. One entry: a run uses one forcing object at a time,
 # and a forcing that changes per chunk (windowed nudging or emissions, or
 # ``Model.resume(forcing=None)`` building a fresh default each call) must not
 # keep every earlier window's tables alive on the device.
 _FORCING_SELECTOR_SLOT: tuple[Any, ...] | None = None
-_DIAG_FLUSH_JIT_CACHE: dict[tuple, Any] = {}
-_DIAG_FINAL_JIT_CACHE: dict[tuple, Any] = {}
-_STEP_FORCING_JIT_CACHE: dict[int, Any] = {}
-_BRACKET_SLICE_JIT_CACHE: dict[tuple[int, int], Any] = {}
 # The last bracket sliced, as ``(tables, n_month_start, bracket, slices)``, so a
 # new selector over the very same table arrays (a forcing re-wrapped per chunk)
 # reuses it. The tables are held, not their ids, so a freed table's id can never
@@ -85,95 +94,93 @@ _BRACKET_SLICE_JIT_CACHE: dict[tuple[int, int], Any] = {}
 _LAST_FORCING_BRACKET: tuple[Any, ...] | None = None
 _MLX_CACHE_CONFIGURED = False
 
+#: Per-model derived state, dropped with the model.
+_CONTEXTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
 _DAYS_IN_MONTH_HOST = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 
 def _ensure_mlx_cache_limit() -> None:
+    """Cap MLX's buffer cache, which otherwise grows towards all of memory."""
     global _MLX_CACHE_CONFIGURED  # noqa: PLW0603
     if _MLX_CACHE_CONFIGURED:
         return
     _MLX_CACHE_CONFIGURED = True
-    try:
-        import mlx.core as mx
-
-        if mx.metal.is_available():
-            dev_info_fn = getattr(mx, "device_info", mx.metal.device_info)
-            info = dev_info_fn()
-            mem_bytes = int(info.get("memory_size", 8 * 1024 * 1024 * 1024))
-            limit = min(
-                max(int(mem_bytes * 0.14), 512 * 1024 * 1024),
-                int(2.25 * 1024 * 1024 * 1024),
-            )
-            mx.set_cache_limit(limit)
-    except Exception:  # noqa: BLE001
-        pass
+    if runtime.emulating() or not mx.metal.is_available():
+        return
+    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    mem_bytes = int(info.get("memory_size", 8 * 1024 * 1024 * 1024))
+    mx.set_cache_limit(min(max(int(mem_bytes * 0.14), 512 * 1024 * 1024),
+                           int(2.25 * 1024 * 1024 * 1024)))
 
 
-def can_use_mps_run(
-    model: Any,
-    initial_state: Any,
-    initial_physics_state: Any,
-    initial_time: Any,
-    initial_step: Any,
-    forcing: Any,
-    observer_xs: Any,
-) -> bool:
-    """Return True when ``model`` should execute the concrete MPS loop.
+def unsupported_reason(model: Any, request: Any) -> str | None:
+    """Return why the Metal loop cannot integrate ``request``, or ``None`` if it can.
 
-    The loop exists to keep the Metal column physics and the Metal
-    semi-Lagrangian transport on one MLX stream, so it needs MLX's Metal
-    runtime and a semi-Lagrangian :class:`DinosaurDycore`; any other
-    composition keeps :meth:`Model._run_from_state`.
+    The loop keeps the semi-Lagrangian tracers of the Dinosaur dycore in MLX
+    memory beside the column physics, so it needs that dycore with the
+    transport the Metal step implements, column-vectorised ComposablePhysics,
+    and float32 throughout. Runs inside a JAX transformation never get here
+    (jcm takes them) and the interval arguments were validated by jcm; only
+    what is specific to this loop is checked.
     """
-    from flax import nnx
     from jcm.dycore.dinosaur.dycore import SEMI_LAGRANGIAN, DinosaurDycore
     from jcm.model import _ambient_explicit_axis
-    from jcm_metal.loop import staged as _mps_staged
+    from jcm.physics.composable_physics import ComposablePhysics
     from jcm.physics.physics_term import PhysicsTerm
 
-    if (
-        jax.default_backend() != "mps"
-        or not _mps_staged._MLX_AVAILABLE
-        or not isinstance(model.dycore, DinosaurDycore)
-        or model.dycore.advection != SEMI_LAGRANGIAN
-        or _ambient_explicit_axis() is not None
-        or not has_mps_metal_terms(model.physics)
-        or any(
-            type(t).diffusion_correction is not PhysicsTerm.diffusion_correction
-            for t in getattr(model.physics, "terms", ())
-        )
-    ):
-        return False
-    param_state = (
-        nnx.state(model.physics, nnx.Param)
-        if isinstance(model.physics, nnx.Module)
-        else None
-    )
-    if has_tracer(
-        (
-            initial_state,
-            initial_physics_state,
-            initial_time,
-            initial_step,
-            forcing,
-            observer_xs,
-            param_state,
-        )
-    ):
-        return False
-    work_dtype = getattr(model.dycore, "physics_dtype", None)
-    if work_dtype is None:
-        work_dtype = jnp.zeros(()).dtype
-    return jnp.dtype(work_dtype) == jnp.float32
-
-
-def _build_surgical_tendency_verifier(physics: Any, dt_float: float):
-    """Build a small ``@jax.jit`` verifier that leaves ``raw_carry`` leaves untouched."""
-    from jcm.physics.composable_physics import ComposablePhysics
-
+    dycore, physics = model.dycore, model.physics
+    if not isinstance(dycore, DinosaurDycore):
+        return f"the model's dycore is {type(dycore).__name__}, not the Dinosaur dycore"
+    if dycore.advection != SEMI_LAGRANGIAN:
+        return (f"the model's tracer transport is {dycore.advection!r}; the Metal "
+                "loop implements the semi-Lagrangian transport")
+    if _ambient_explicit_axis() is not None:
+        return "the model is sharded over several devices"
     if not isinstance(physics, ComposablePhysics):
-        return None
+        return f"the physics is {type(physics).__name__}, not a ComposablePhysics"
+    if not physics.vectorize_columns:
+        return ("the physics works on the longitude-latitude grid, not on "
+                "flattened columns (vectorize_columns is off)")
+    if physics._column_state_sharding is not None:
+        return "the physics is sharded over several devices"
+    # The loop does not apply a physics correction to the dycore's diffusion.
+    if any(type(term).diffusion_correction is not PhysicsTerm.diffusion_correction
+           for term in physics.terms):
+        return "a physics term corrects the dycore's diffusion"
+    tracers = getattr(request.initial_state, "tracers", None)
+    if not isinstance(tracers, dict) or "specific_humidity" not in tracers:
+        return "the dynamics state has no gridded specific humidity"
+    humidity = tracers["specific_humidity"]
+    if humidity.ndim != 3 or humidity.dtype != jnp.float32:
+        return (f"the dynamics state is {humidity.dtype}, not float32"
+                if humidity.ndim == 3 else "the dynamics state is not a lat-lon grid")
+    dtype = getattr(dycore, "physics_dtype", None)
+    if jnp.dtype(jnp.zeros(()).dtype if dtype is None else dtype) != jnp.float32:
+        return "JAX is not computing in float32 (jax_enable_x64 is on)"
+    try:
+        save = parse_duration_seconds(request.save_interval)
+        total = parse_duration_seconds(request.total_time)
+    except (TypeError, ValueError):
+        return None  # run() raises jcm's own error
+    if save <= 0 or total <= 0:
+        return "the window has no steps"
+    tracer_keys = tuple(k for k in tracers if k != "specific_humidity")
+    return sl_fast.unsupported_reason(dycore, tracer_keys)
 
+
+def _tendency_verifier(physics: Any, dt_float: float):
+    """Return the positivity limiter of ``physics``' water tracers.
+
+    ``verify(state, raw_tendency, raw_carry)`` is
+    :func:`jcm.physics_interface.finalize_physics_tendencies_and_carry` for a
+    ``ComposablePhysics``, with the same arithmetic, written so that the carry's
+    other leaves pass through untouched rather than through one jit that
+    copies them. It returns the applied tendency, the carry with the water
+    positivity ledger and the capped ``_prev_step`` humidity tendency, the
+    positivity-capped tracer names, and the capped water tendencies stacked as
+    ``(1 + len(names), nlev, ncols)`` for the MLX side.
+    """
     declared_tracers = frozenset(spec.name for spec in physics.required_tracers())
     cache: dict[tuple[tuple[str, ...], tuple[int, ...], bool], Any] = {}
 
@@ -198,12 +205,11 @@ def _build_surgical_tendency_verifier(physics: Any, dt_float: float):
             @jax.jit
             def jit_fn(q_state, nn_state_tup, raw_t, raw_q, nn_tend_tup, p_thk):
                 qpos = jnp.maximum(q_state, 0.0)
-                inv_dt = 1.0 / dt_float
-                capped_dq = jnp.maximum(raw_q, -qpos * inv_dt)
+                capped_dq = jnp.maximum(raw_q, -qpos / dt_float)
                 capped_nn = tuple(
                     jnp.maximum(
                         nn_tend_tup[i],
-                        -jnp.maximum(nn_state_tup[i], 0.0) * inv_dt,
+                        -jnp.maximum(nn_state_tup[i], 0.0) / dt_float,
                     )
                     for i in range(len(nonneg_names))
                 )
@@ -225,13 +231,13 @@ def _build_surgical_tendency_verifier(physics: Any, dt_float: float):
                     zeros,
                 )
                 cond_corr = liq_corr + ice_corr
-                avail = qpos * inv_dt + capped_dq
+                avail = qpos / dt_float + capped_dq
                 safe_corr = jnp.where(cond_corr > 0.0, cond_corr, 1.0)
                 charge_frac = jnp.where(
                     cond_corr > 0.0, jnp.clip(avail / safe_corr, 0.0, 1.0), 0.0
                 )
                 charge = charge_frac * cond_corr
-                app_dq = jnp.maximum(capped_dq - charge, -qpos * inv_dt)
+                app_dq = jnp.maximum(capped_dq - charge, -qpos / dt_float)
                 heating = (
                     charge_frac
                     * (
@@ -315,189 +321,6 @@ def _build_surgical_tendency_verifier(physics: Any, dt_float: float):
         return applied, new_carry, nonneg_names, capped_water_col
 
     return verify
-
-
-def _build_surgical_post_anchor(model: Any, dt_float: float):
-    """Build a minimal post-physics anchor updater without full-state round-trips."""
-    from jcm.physics.composable_physics import ComposablePhysics
-
-    physics = model.physics
-    if not model._post_physics_fields or not isinstance(physics, ComposablePhysics):
-        return None
-
-    slot_names = physics._slot_names()
-    vec_cols = bool(physics.vectorize_columns)
-
-    try:
-        from dinosaur.scales import units
-        from jcm.dycore.dinosaur.dycore import DinosaurDycore, SEMI_LAGRANGIAN
-    except Exception:  # noqa: BLE001
-        DinosaurDycore = ()  # type: ignore[assignment]
-        SEMI_LAGRANGIAN = ""
-
-    dycore = model.dycore
-    if (
-        isinstance(dycore, DinosaurDycore)
-        and dycore._advection == SEMI_LAGRANGIAN
-        and all(
-            nm == "temperature" or nm in dycore._nodal_tracers
-            for nm in slot_names
-        )
-    ):
-        specs = dycore._physics_specs
-        nd_rate = float(
-            specs.nondimensionalize(1.0 * units.dimensionless / units.second)
-        )
-        dim_val = float(specs.dimensionalize(1.0, units.dimensionless).m)
-        dt_dy = float(dycore._dt)
-        eq = dycore._primitive
-        grid = eq.coords.horizontal
-        tr_slot_names = tuple(
-            nm for nm in slot_names if nm not in ("temperature", "specific_humidity")
-        )
-
-        @jax.jit
-        def _anchor_dino_jit(
-            temp_var_modal,
-            q_raw,
-            tr_raw_tup,
-            t_tend,
-            q_tend,
-            tr_tend_tup,
-        ):
-            t_after = (
-                grid.to_nodal(temp_var_modal + dycore._dt * grid.to_modal(t_tend))
-                + eq.reference_temperature[:, jnp.newaxis, jnp.newaxis]
-            )
-            q_after = jnp.maximum(
-                (q_raw + (dt_dy * nd_rate) * q_tend) * dim_val, 0.0
-            )
-            tr_after = []
-            for i, nm in enumerate(tr_slot_names):
-                spec = dycore.tracer_specs.get(nm)
-                if spec is not None and not spec.nondimensionalize:
-                    v = tr_raw_tup[i] + dt_dy * tr_tend_tup[i]
-                else:
-                    v = (tr_raw_tup[i] + (dt_dy * nd_rate) * tr_tend_tup[i]) * dim_val
-                if nm in _NON_NEGATIVE_TRACERS:
-                    v = jnp.maximum(v, 0.0)
-                tr_after.append(v)
-            if vec_cols:
-                nlev = t_after.shape[0]
-                t_after = t_after.reshape(nlev, -1)
-                q_after = q_after.reshape(nlev, -1)
-                tr_after = [v.reshape(nlev, -1) for v in tr_after]
-            slot_tr = {nm: tr_after[i] for i, nm in enumerate(tr_slot_names)}
-            return {
-                "temperature": t_after,
-                "specific_humidity": q_after,
-                "tracers": slot_tr,
-                "valid": jnp.ones((), dtype=t_after.dtype),
-            }
-
-        def record_fn(x, pstate_clamped, phys_tend, carry):
-            del pstate_clamped
-            slot = _anchor_dino_jit(
-                x.temperature_variation,
-                x.tracers["specific_humidity"],
-                tuple(x.tracers[nm] for nm in tr_slot_names),
-                phys_tend.temperature,
-                phys_tend.specific_humidity,
-                tuple(phys_tend.tracers[nm] for nm in tr_slot_names),
-            )
-            return {**carry, POST_PHYSICS_STATE_KEY: slot}
-
-        return record_fn
-
-    @jax.jit
-    def _fallback_anchor_jit(x, pstate_clamped, phys_tend, slot_template):
-        dummy_carry = {POST_PHYSICS_STATE_KEY: slot_template}
-        out = record_post_physics_anchor(
-            physics,
-            dummy_carry,
-            pstate_clamped,
-            phys_tend,
-            dt_float,
-            after_physics_state_fn=partial(dycore.after_physics_state, x),
-        )
-        return out[POST_PHYSICS_STATE_KEY]
-
-    def record_fallback(x, pstate_clamped, phys_tend, carry):
-        slot = _fallback_anchor_jit(
-            x, pstate_clamped, phys_tend, carry[POST_PHYSICS_STATE_KEY]
-        )
-        return {**carry, POST_PHYSICS_STATE_KEY: slot}
-
-    return record_fallback
-
-
-def _get_model_bridges(model: Any):
-    bridges = _MODEL_BRIDGE_CACHE.get(model)
-    if bridges is not None:
-        return bridges
-    owner = model
-    model = weakref.proxy(model)
-
-    dt_float = float(model.dt_si.m)
-    has_dycore_fields = bool(model._dycore_field_names)
-    has_post_anchor = bool(model._post_physics_fields)
-
-    @jax.jit
-    def project_state_fn(x):
-        pstate_raw = model.dycore.to_physics_state(x)
-        extra = (
-            model.dycore.physics_fields(x, pstate_raw)
-            if has_dycore_fields
-            else {}
-        )
-        pstate_clamped = verify_state(pstate_raw)
-        return pstate_clamped, extra
-
-    surgical_verifier = _build_surgical_tendency_verifier(model.physics, dt_float)
-    surgical_anchor = (
-        _build_surgical_post_anchor(model, dt_float)
-        if has_post_anchor
-        else None
-    )
-
-    if surgical_verifier is not None:
-        def finalize_step_fn(x, pstate_clamped, raw_tendency, raw_carry):
-            phys_tend, new_carry, _, _ = surgical_verifier(
-                pstate_clamped, raw_tendency, raw_carry
-            )
-            if surgical_anchor is not None:
-                new_carry = surgical_anchor(
-                    x, pstate_clamped, phys_tend, new_carry
-                )
-            return phys_tend, new_carry
-    else:
-        @jax.jit
-        def finalize_step_fn(x, pstate_clamped, raw_tendency, raw_carry):
-            physics_tendency, new_physics_state = (
-                finalize_physics_tendencies_and_carry(
-                    pstate_clamped,
-                    raw_tendency,
-                    raw_carry,
-                    dt_float,
-                    model.physics,
-                )
-            )
-            if has_post_anchor:
-                new_physics_state = record_post_physics_anchor(
-                    model.physics,
-                    new_physics_state,
-                    pstate_clamped,
-                    physics_tendency,
-                    dt_float,
-                    after_physics_state_fn=partial(
-                        model.dycore.after_physics_state, x
-                    ),
-                )
-            return physics_tendency, new_physics_state
-
-    bridges = (project_state_fn, finalize_step_fn)
-    _MODEL_BRIDGE_CACHE[owner] = bridges
-    return bridges
 
 
 def _resolve_snap(diag: dict, name: str):
@@ -850,8 +673,6 @@ def _apply_mlx_out3d_accum(
     """Materialize MLX-accumulated pure-output 3-D diagnostics once per frame."""
     if not mlx_out3d_accum or not isinstance(avg_diag, dict):
         return avg_diag
-    import mlx.core as mx
-
     inv_n = np.float32(1.0 / float(inner_steps))
     mean_mx: dict[str, Any] = {
         k: v * inv_n for k, v in mlx_out3d_accum.items()
@@ -1254,217 +1075,130 @@ def _make_excluded_accum_pruner(physics: Any, template: Any):
     return _prune
 
 
-def _get_empty_diagnostics(model: Any):
-    empty = _MODEL_EMPTY_DIAG_CACHE.get(model)
-    if empty is None:
-        empty = model.physics.get_empty_data(model.coords)
-        _MODEL_EMPTY_DIAG_CACHE[model] = empty
-    return empty
+class _Context:
+    """What the loop derives from one model, rebuilt when the model changes.
+
+    Holds nothing that keeps the model, its physics or its dycore alive. It
+    belongs to the physics and dycore it was made for, and to the mirrors in use
+    for that physics.
+    """
+
+    def __init__(self, model: Any) -> None:
+        self.physics = weakref.ref(model.physics)
+        self.dycore = weakref.ref(model.dycore)
+        self.selection = REGISTRY.select(model.physics)
+        self.empty_diagnostics = model.physics.get_empty_data(model.coords)
+        self.frames: dict[tuple, _Frames] = {}
+        self.loops: dict[tuple[str, ...], dict] = {}
+
+    def current(self, model: Any) -> bool:
+        return (self.physics() is model.physics and self.dycore() is model.dycore
+                and self.selection is REGISTRY.select(model.physics))
 
 
-def _get_frame_fns(
-    model: Any,
-    initial_state: Any,
-    initial_physics_state: Any,
-    output_averages: bool,
-    inner_steps: int,
-    output_selection: OutputSelection,
-):
+def _context(model: Any) -> _Context:
+    ctx = _CONTEXTS.get(model)
+    if ctx is None or not ctx.current(model):
+        ctx = _CONTEXTS[model] = _Context(model)
+    return ctx
+
+
+def _loop_helpers(model: Any, ctx: _Context, initial_state: Any) -> dict:
+    """Return the jitted helpers for ``initial_state``'s tracer set."""
+    tracer_keys = tuple(k for k in initial_state.tracers if k != "specific_humidity")
+    # The dycore's bundle is rebuilt when its configuration changes (its tracer
+    # specs can be reassigned after construction); the helpers built from the
+    # old one go with it.
+    dycore_bundle = sl_fast.step_bundle(model.dycore, tracer_keys)
+    cached = ctx.loops.get(tracer_keys)
+    if cached is None or cached["dycore_bundle"] is not dycore_bundle:
+        cached = ctx.loops[tracer_keys] = _build_loop(
+            model, initial_state, tracer_keys, ctx.selection, dycore_bundle)
+    return cached
+
+
+@dataclasses.dataclass(frozen=True)
+class _Frames:
+    """What turns the per-step results of a window into saved frames."""
+
+    #: Strips carry-only and output-excluded fields before accumulation.
+    prune_excluded: Any
+    #: ``output_keep`` / ``output_drop`` on the diagnostics, or ``None``.
+    select_physics: Any
+    #: ``(dynamics, diagnostics, dycore fields) -> (dynamics, diagnostics)`` of a snapshot frame.
+    finalize_snapshot: Any
+    #: Stacks the frames, their midpoints and their bounds along a new first axis.
+    stack: Any
+
+
+def _frames(model: Any, ctx: _Context, initial_state: Any,
+            initial_physics_state: Any, output_selection: OutputSelection) -> _Frames:
     from jcm.model import _without_unsaved_carry_slots
 
-    per_model = _MODEL_FRAME_FN_CACHE.get(model)
-    if per_model is None:
-        per_model = {}
-        _MODEL_FRAME_FN_CACHE[model] = per_model
-
-    key = (output_averages, inner_steps, output_selection)
-    cached = per_model.get(key)
+    nodal_shape = tuple(initial_state.tracers["specific_humidity"].shape)
+    key = (tree_structure(initial_physics_state), nodal_shape, output_selection)
+    cached = ctx.frames.get(key)
     if cached is not None:
         return cached
 
-    empty_diagnostics = _get_empty_diagnostics(model)
-    model = weakref.proxy(model)
-    prune_excluded = _make_excluded_accum_pruner(model.physics, empty_diagnostics)
-
-    select_physics = None
-    if not output_selection.is_default:
-        nodal_shape = tuple(
-            jax.eval_shape(
-                model.dycore.to_physics_state, initial_state
-            ).u_wind.shape
-        )
-        select_physics = make_physics_pruner(
-            model.physics,
-            output_selection,
-            prune_excluded(_without_unsaved_carry_slots(initial_physics_state)),
-            nodal_shape,
-        )
+    proxy = weakref.proxy(model)
+    prune_excluded = _make_excluded_accum_pruner(model.physics, ctx.empty_diagnostics)
     selection = None if output_selection.is_default else output_selection
+    select_physics = None
+    if selection is not None:
+        select_physics = make_physics_pruner(
+            model.physics, output_selection,
+            _without_unsaved_carry_slots(initial_physics_state), nodal_shape)
 
     @jax.jit
-    def stack_frames_1_fn(frame0, midpoint0, bounds0):
-        preds = tree_map(lambda x: jnp.expand_dims(x, axis=0), frame0)
-        times = tree_map(
-            lambda x: jax.lax.stop_gradient(jnp.expand_dims(x, axis=0)),
-            midpoint0,
-        )
-        t_bounds = tree_map(
-            lambda x: jax.lax.stop_gradient(jnp.expand_dims(x, axis=0)),
-            bounds0,
-        )
-        return preds.replace(times=times, time_bounds=t_bounds)
+    def finalize_snapshot(pstate_final, ps_final, extra_final):
+        ps_clean = _without_unsaved_carry_slots(ps_final)
+        if isinstance(ps_clean, dict):
+            updates = {
+                name: extra_final[name].reshape(ps_clean[name].shape).astype(
+                    ps_clean[name].dtype)
+                for name in proxy._STATE_DIAGNOSED_OUTPUTS
+                if name in extra_final and name in ps_clean
+            }
+            if updates:
+                ps_clean = {**ps_clean, **updates}
+        dyn_out = (pstate_final if selection is None
+                   else select_dynamics(pstate_final, selection))
+        if select_physics is not None:
+            ps_clean = select_physics(ps_clean)
+        return dyn_out, ps_clean
 
-    @jax.jit
-    def stack_frames_multi_fn(frames, midpoints, bounds_list):
+    def stack_frames(frames, midpoints, bounds):
+        # Times are labels of the model clock, never differentiated.
+        def stack(*xs):
+            return jax.lax.stop_gradient(jnp.stack(xs, axis=0))
+
         preds = tree_map(lambda *xs: jnp.stack(xs, axis=0), *frames)
-        times = tree_map(
-            lambda *xs: jax.lax.stop_gradient(jnp.stack(xs, axis=0)),
-            *midpoints,
-        )
-        t_bounds = tree_map(
-            lambda *xs: jax.lax.stop_gradient(jnp.stack(xs, axis=0)),
-            *bounds_list,
-        )
-        return preds.replace(times=times, time_bounds=t_bounds)
+        return preds.replace(times=tree_map(stack, *midpoints),
+                             time_bounds=tree_map(stack, *bounds))
 
-    def stack_frames_fn(frames, midpoints, bounds_list):
-        if len(frames) == 1:
-            return stack_frames_1_fn(frames[0], midpoints[0], bounds_list[0])
-        return stack_frames_multi_fn(frames, midpoints, bounds_list)
-
-    if output_averages:
-
-        @jax.jit
-        def init_accum_fn(pstate0):
-            dyn0 = (
-                select_dynamics(pstate0, selection)
-                if selection is not None
-                else pstate0
-            )
-            return tree_map(jnp.zeros_like, dyn0)
-
-        @jax.jit
-        def accum_dyn_step_fn(x_sum, pstate_next):
-            dyn_next = (
-                select_dynamics(pstate_next, selection)
-                if selection is not None
-                else pstate_next
-            )
-            return tree_map(lambda a, b: a + b, x_sum, dyn_next)
-
-        @jax.jit
-        def finalize_frame_avg_fn(x_sum, avg_diag, extra_start, extra_end):
-            avg_dyn = tree_map(lambda s: s / inner_steps, x_sum)
-            if isinstance(avg_diag, dict):
-                updates = {}
-                for name in model._STATE_DIAGNOSED_OUTPUTS:
-                    if name in extra_end and name in avg_diag:
-                        updates[name] = avg_diag[name] + (
-                            (extra_end[name] - extra_start[name]) / inner_steps
-                        ).reshape(avg_diag[name].shape).astype(
-                            avg_diag[name].dtype
-                        )
-                if updates:
-                    avg_diag = {**avg_diag, **updates}
-            return avg_dyn, avg_diag
-
-        out = (
-            init_accum_fn,
-            accum_dyn_step_fn,
-            finalize_frame_avg_fn,
-            (prune_excluded, select_physics),
-            stack_frames_fn,
-        )
-    else:
-        @jax.jit
-        def finalize_frame_snap_fn(pstate_final, ps_final, extra_final):
-            ps_clean = _without_unsaved_carry_slots(ps_final)
-            if isinstance(ps_clean, dict):
-                updates = {}
-                for name in model._STATE_DIAGNOSED_OUTPUTS:
-                    if name in extra_final and name in ps_clean:
-                        updates[name] = (
-                            extra_final[name]
-                            .reshape(ps_clean[name].shape)
-                            .astype(ps_clean[name].dtype)
-                        )
-                if updates:
-                    ps_clean = {**ps_clean, **updates}
-            dyn_out = (
-                select_dynamics(pstate_final, selection)
-                if selection is not None
-                else pstate_final
-            )
-            if selection is not None and select_physics is not None:
-                ps_clean = select_physics(ps_clean)
-            return dyn_out, ps_clean
-
-        out = (None, None, None, finalize_frame_snap_fn, stack_frames_fn)
-
-    per_model[key] = out
-    return out
+    frames = ctx.frames[key] = _Frames(
+        prune_excluded, select_physics, finalize_snapshot, jax.jit(stack_frames))
+    return frames
 
 
-def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
-    """Build MLX-resident cross-step nodal-tracer helpers when supported."""
-    from jcm.physics.composable_physics import ComposablePhysics
+def _build_loop(model: Any, initial_state: Any, tracer_keys: tuple[str, ...],
+                selection: Any, dycore_bundle: dict):
+    """Build the jitted helpers of the MLX-resident loop for one tracer set.
 
-    if not isinstance(model.physics, ComposablePhysics):
-        return None
-    if not (
-        getattr(model.physics, "vectorize_columns", False)
-        and getattr(model.physics, "_column_state_sharding", None) is None
-        and has_mps_metal_terms(model.physics)
-    ):
-        return None
-    if not hasattr(initial_state, "tracers") or not isinstance(
-        initial_state.tracers, dict
-    ):
-        return None
-    if "specific_humidity" not in initial_state.tracers:
-        return None
-
-    try:
-        import mlx.core as mx
-        from jcm_metal.dycore import sl_metal as _sl_metal
-        from jcm_metal.dycore.sl_fast import build_mps_mlx_step_bundle
-        from jcm.dycore.dinosaur.dycore import SEMI_LAGRANGIAN, DinosaurDycore
-        from jcm.dycore.dinosaur.state_bridge import (
-            CONDENSATE_TRACERS,
-            dynamics_state_to_physics_state,
-        )
-    except Exception:  # noqa: BLE001
-        return None
-
-    if (
-        not isinstance(model.dycore, DinosaurDycore)
-        or model.dycore.advection != SEMI_LAGRANGIAN
-        or not _sl_metal.is_available()
-    ):
-        return None
-
-    tracer_keys = tuple(
-        k for k in initial_state.tracers if k != "specific_humidity"
+    ``dycore_bundle`` is :func:`jcm_metal.dycore.sl_fast.step_bundle`'s result
+    for the model's dycore. The helpers close over the model weakly, so that a
+    cached loop does not keep it alive.
+    """
+    from jcm.dycore.dinosaur.state_bridge import (
+        CONDENSATE_TRACERS,
+        dynamics_state_to_physics_state,
     )
-    per_model = _MODEL_MLX_LOOP_CACHE.get(model)
-    if per_model is None:
-        per_model = {}
-        _MODEL_MLX_LOOP_CACHE[model] = per_model
-    if tracer_keys in per_model:
-        return per_model[tracer_keys]
+
     model = weakref.proxy(model)
-
-    dycore_bundle = build_mps_mlx_step_bundle(model.dycore, tracer_keys)
-    if dycore_bundle is None:
-        per_model[tracer_keys] = None
-        return None
-
-    q_sample = initial_state.tracers["specific_humidity"]
-    if q_sample.ndim != 3 or q_sample.dtype != jnp.float32:
-        per_model[tracer_keys] = None
-        return None
-
-    nlev, nlon, nlat = (int(d) for d in q_sample.shape)
+    nlev, nlon, nlat = (
+        int(d) for d in initial_state.tracers["specific_humidity"].shape
+    )
     ncols = nlon * nlat
     n_tr = len(tracer_keys)
     canon_names = ("specific_humidity",) + tracer_keys
@@ -1511,10 +1245,7 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
 
     dt_float = float(model.dt_si.m)
     has_dycore_fields = bool(model._dycore_field_names)
-    surgical_verifier = _build_surgical_tendency_verifier(
-        model.physics, dt_float
-    )
-    assert surgical_verifier is not None
+    tendency_verifier = _tendency_verifier(model.physics, dt_float)
 
     @jax.jit
     def pack_init_tracers_jit(x):
@@ -1550,14 +1281,13 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
     def unpack_coupled_x0_jit(arr_3d):
         return tuple(arr_3d[pos] for pos in range(len(coupled_pos_in_x0)))
 
+    # A term that reads the previous step's post-physics state runs from the
+    # copy a mirror keeps on the GPU, or else from the JAX slot of the carry,
+    # which costs a transfer to build. Only a term without a mirror needs it.
     need_jax_post_slot = any(
-        getattr(t, "name", "") == "echam_1m_microphysics"
-        or (
-            getattr(t, "name", "") == "lohmann_2m_microphysics"
-            and hasattr(t, "params")
-            and int(t.params.get_value().nic_cirrus) != 2
-        )
-        for t in model.physics.terms
+        getattr(term, "requires_post_physics_fields", ())
+        and selection.get(term) is None
+        for term in model.physics.terms
     )
 
     from dinosaur import spherical_harmonic as _sh
@@ -1817,17 +1547,15 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
                 s_tup[4] + pstate_notr.normalized_surface_pressure,
             )
 
-        inv_n = 1.0 / float(inner_steps)
-
         @jax.jit
         def _finalize_dyn_jit(s_tup, avg_tr_col):
             full_avg = PhysicsState(
-                u_wind=s_tup[0] * inv_n,
-                v_wind=s_tup[1] * inv_n,
-                temperature=s_tup[2] * inv_n,
+                u_wind=s_tup[0] / inner_steps,
+                v_wind=s_tup[1] / inner_steps,
+                temperature=s_tup[2] / inner_steps,
                 specific_humidity=avg_tr_col[0].reshape(nlev, nlon, nlat),
-                geopotential=s_tup[3] * inv_n,
-                normalized_surface_pressure=s_tup[4] * inv_n,
+                geopotential=s_tup[3] / inner_steps,
+                normalized_surface_pressure=s_tup[4] / inner_steps,
                 tracers={
                     tracer_keys[i]: avg_tr_col[i + 1].reshape(nlev, nlon, nlat)
                     for i in range(n_tr)
@@ -1848,7 +1576,7 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
                 for name in model._STATE_DIAGNOSED_OUTPUTS:
                     if name in extra_end and name in avg_diag:
                         updates[name] = avg_diag[name] + (
-                            (extra_end[name] - extra_start[name]) * inv_n
+                            (extra_end[name] - extra_start[name]) / inner_steps
                         ).reshape(avg_diag[name].shape).astype(
                             avg_diag[name].dtype
                         )
@@ -1869,9 +1597,7 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
         frame_mlx_cache[fkey] = res
         return res
 
-    bundle = {
-        "mx": mx,
-        "sl_metal": _sl_metal,
+    return {
         "dycore_bundle": dycore_bundle,
         "nlev": nlev,
         "nlon": nlon,
@@ -1894,7 +1620,7 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
         "need_jax_post_slot": need_jax_post_slot,
         "base_sync_tr_set": base_sync_tr_set,
         "dt_float": dt_float,
-        "surgical_verifier": surgical_verifier,
+        "tendency_verifier": tendency_verifier,
         "pack_init_tracers_jit": pack_init_tracers_jit,
         "unpack_final_tracers_jit": unpack_final_tracers_jit,
         "build_post_slot_jit": build_post_slot_jit,
@@ -1903,31 +1629,39 @@ def _get_mlx_cross_step_bundle(model: Any, initial_state: Any):
         "get_unpack_sync_fn": get_unpack_sync_fn,
         "get_mlx_frame_fns": get_mlx_frame_fns,
     }
-    per_model[tracer_keys] = bundle
-    return bundle
 
 
-def run_from_state_mps(
-    model: Any,
-    initial_state: Any,
-    initial_physics_state: Any,
-    initial_time: jdt.Datetime,
-    initial_step: Any,
-    forcing: ForcingData,
-    save_interval=10.0,
-    total_time=120.0,
-    output_averages: bool = False,
-    observer_xs=(),
-    snapshot_stride: int = 0,
-    snapshot_fields: tuple[str, ...] = (),
-    output_selection: OutputSelection = OutputSelection(),
-):
-    """Execute ``Model._run_from_state`` via staged Metal calls on MPS."""
+def run(model: Any, request: Any) -> tuple:
+    """Integrate ``request`` and return what ``Model._run_from_state`` returns.
+
+    The result is ``(final dynamics state, final physics carry, final clock,
+    final step count, predictions, observations, snapshots)``.
+
+    Raises:
+        ValueError: ``request``'s ``save_interval`` is not a whole number of
+            timesteps, ``total_time`` is not a whole number of save intervals,
+            or the snapshot arguments do not fit the save interval. These are
+            the errors ``Model._run_from_state`` raises.
+
+    """
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(_SWITCH_INTERVAL)
+    try:
+        return _integrate(model, request)
+    finally:
+        sys.setswitchinterval(previous)
+
+
+def _integrate(model: Any, request: Any) -> tuple:
     from jcm.model import (
         _compile_signature,
         _datetime_pair,
         _first_compiled_params,
     )
+
+    (initial_state, initial_physics_state, initial_time, initial_step, forcing,
+     save_interval, total_time, output_averages, observer_xs, snapshot_stride,
+     snapshot_fields, output_selection) = request.run_args()
 
     _ensure_mlx_cache_limit()
     dt_seconds = int(model.dt_si.m)
@@ -1946,6 +1680,8 @@ def run_from_state_mps(
     inner_steps = save_seconds // dt_seconds
     outer_steps = total_seconds // save_seconds
 
+    ctx = _context(model)
+
     have_snapshots = snapshot_stride > 0 and len(snapshot_fields) > 0
     if have_snapshots:
         if not output_averages:
@@ -1958,9 +1694,8 @@ def run_from_state_mps(
                 f"snapshot stride {snapshot_stride} must divide the "
                 f"{inner_steps} inner steps per save interval."
             )
-        empty_diagnostics = _get_empty_diagnostics(model)
         for name in snapshot_fields:
-            tmpl = _resolve_snap(empty_diagnostics, name)
+            tmpl = _resolve_snap(ctx.empty_diagnostics, name)
             if tmpl.ndim not in (1, 2):
                 raise ValueError(
                     f"snapshot field {name!r} has shape {tmpl.shape}; only "
@@ -1968,6 +1703,8 @@ def run_from_state_mps(
                     "at 3-hourly cadence belong in a dedicated run."
                 )
 
+    # Forcing is aligned to the working float precision once, as jcm does
+    # before it slices the forcing per step.
     work_dtype = jnp.zeros(()).dtype
     have_observers = bool(model.observers)
     observe_step_jit = None
@@ -1981,26 +1718,43 @@ def run_from_state_mps(
                 for obs, ox in zip(observers, obs_x_step)
             )
 
-    project_state_fn, finalize_step_fn = _get_model_bridges(
-        model
-    )
-    forcing_selector = _get_cached_forcing_selector(
-        forcing, dt_seconds, work_dtype
-    )
+    forcing_selector = _get_cached_forcing_selector(forcing, dt_seconds, work_dtype)
+    frames = _frames(model, ctx, initial_state, initial_physics_state,
+                     output_selection)
+    loop = _loop_helpers(model, ctx, initial_state)
+    selection = ctx.selection
+
+    dy_b = loop["dycore_bundle"]
+    nlev = loop["nlev"]
+    nlon = loop["nlon"]
+    nlat = loop["nlat"]
+    ncols = loop["ncols"]
+    n_tr = loop["n_tr"]
+    n_nodal = loop["n_nodal"]
+    tracer_keys = loop["tracer_keys"]
+    tr_idx_map = loop["tr_idx_map"]
+    nonneg_tr_indices = loop["nonneg_tr_indices"]
+    nonneg_tr_names = loop["nonneg_tr_names"]
+    capped_canon_indices = loop["capped_canon_indices"]
+    nonneg_canon_mask = loop["nonneg_canon_mask"]
+    has_mcp = loop["has_mcp"]
+    raw_coupled_canon_indices = loop["raw_coupled_canon_indices"]
+    sync_x0_canon_indices = loop["sync_x0_canon_indices"]
+    coupled_pos_in_x0 = loop["coupled_pos_in_x0"]
+    has_post_anchor = loop["has_post_anchor"]
+    base_sync_tr_set = loop["base_sync_tr_set"]
+    dt_float = loop["dt_float"]
+    tendency_verifier = loop["tendency_verifier"]
+    project_notr_jit = loop["project_notr_jit"]
+    get_unpack_sync_fn = loop["get_unpack_sync_fn"]
+    build_post_slot_jit = loop["build_post_slot_jit"]
     (
-        init_accum_fn,
-        accum_dyn_step_fn,
-        finalize_frame_avg_fn,
-        avg_or_snap_aux,
-        stack_frames_fn,
-    ) = _get_frame_fns(
-        model,
-        initial_state,
-        initial_physics_state,
-        output_averages,
-        inner_steps,
-        output_selection,
-    )
+        init_notr_sum_fn,
+        accum_notr_step_fn,
+        finalize_avg_mlx_fn,
+        build_snap_pstate_fn,
+    ) = loop["get_mlx_frame_fns"](inner_steps, output_selection, output_averages)
+    mps_dev = runtime.device()
 
     x = initial_state
     ps = initial_physics_state
@@ -2017,623 +1771,439 @@ def run_from_state_mps(
         {nm: [] for nm in snapshot_fields} if have_snapshots else {}
     )
 
-    # Ids of the placeholder leaves whose real values the MLX loop accumulates
-    # itself; the eager loop below has none, but passes the set all the same.
+    def _resolve_sync_tr() -> tuple[int, ...]:
+        needed_tr = get_needed_state_tr_indices(
+            model.physics, tracer_keys, selection)
+        if needed_tr is None:
+            return tuple(range(n_tr))
+        return tuple(sorted(base_sync_tr_set | set(needed_tr)))
+
+    def _build_state_tr_tup(
+        sync_tr_idx: tuple[int, ...],
+        sync_cols: tuple[jax.Array, ...],
+        z_col: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        arrs = [z_col] * n_tr
+        for pos, tr_i in enumerate(sync_tr_idx):
+            arrs[tr_i] = sync_cols[pos]
+        return tuple(arrs)
+
+    x_modal = x.replace(tracers={})
+    x_raw_init_j = loop["pack_init_tracers_jit"](x)
+    dp_init_j = dy_b["column_weight_fn"](x_modal) if has_mcp else None
+    x_raw_mx = mx.from_dlpack(np.array(x_raw_init_j, copy=False))
+    del x_raw_init_j
+
+    sync_tr_idx = _resolve_sync_tr()
+    state_tr_mx, raw_coupled_mx, sync_tr_mx = sl_metal.init_clean_nodal_mlx(
+        x_raw_mx,
+        dp_init_j,
+        nonneg_canon_mask=nonneg_canon_mask,
+        has_mcp=has_mcp,
+        raw_coupled_canon_indices=raw_coupled_canon_indices,
+        sync_tr_indices=sync_tr_idx,
+    )
+    eval_init = [x_raw_mx, state_tr_mx, raw_coupled_mx]
+    if sync_tr_mx is not None:
+        eval_init.append(sync_tr_mx)
+    mx.eval(*eval_init)
+
+    raw_coupled_j = jax.device_put(np.array(raw_coupled_mx, copy=False), mps_dev)
+    pstate_notr, extra, z_col = project_notr_jit(x_modal, raw_coupled_j)
+    if sync_tr_mx is not None:
+        sync_tr_j = jax.device_put(np.array(sync_tr_mx, copy=False), mps_dev)
+        sync_cols, nn_3d_tup = get_unpack_sync_fn(sync_tr_idx)(sync_tr_j)
+    else:
+        sync_cols, nn_3d_tup = (), ()
+    state_tr_tup = _build_state_tr_tup(sync_tr_idx, sync_cols, z_col)
+
+    # With no snapshots or observers to read the per-step values, the kernels
+    # that can accumulate their pure-output 3-D diagnostics on the GPU do so
+    # and hand over the frame mean once; the placeholders stand in the carry.
+    use_mlx_out3d_defer = (
+        output_averages and not have_snapshots and not have_observers
+    )
+    mlx_out3d_placeholders: dict[str, Any] | None = None
     mlx_ph_ids: frozenset[int] = frozenset()
-    mlx_loop = _get_mlx_cross_step_bundle(model, x)
-    if mlx_loop is not None:
-        mx = mlx_loop["mx"]
-        sl_metal = mlx_loop["sl_metal"]
-        dy_b = mlx_loop["dycore_bundle"]
-        nlev = mlx_loop["nlev"]
-        nlon = mlx_loop["nlon"]
-        nlat = mlx_loop["nlat"]
-        ncols = mlx_loop["ncols"]
-        n_tr = mlx_loop["n_tr"]
-        n_nodal = mlx_loop["n_nodal"]
-        tracer_keys = mlx_loop["tracer_keys"]
-        tr_idx_map = mlx_loop["tr_idx_map"]
-        nonneg_tr_indices = mlx_loop["nonneg_tr_indices"]
-        nonneg_tr_names = mlx_loop["nonneg_tr_names"]
-        capped_canon_indices = mlx_loop["capped_canon_indices"]
-        nonneg_canon_mask = mlx_loop["nonneg_canon_mask"]
-        has_mcp = mlx_loop["has_mcp"]
-        raw_coupled_canon_indices = mlx_loop["raw_coupled_canon_indices"]
-        sync_x0_canon_indices = mlx_loop["sync_x0_canon_indices"]
-        coupled_pos_in_x0 = mlx_loop["coupled_pos_in_x0"]
-        has_post_anchor = mlx_loop["has_post_anchor"]
-        base_sync_tr_set = mlx_loop["base_sync_tr_set"]
-        dt_float = mlx_loop["dt_float"]
-        surgical_verifier = mlx_loop["surgical_verifier"]
-        project_notr_jit = mlx_loop["project_notr_jit"]
-        get_unpack_sync_fn = mlx_loop["get_unpack_sync_fn"]
-        build_post_slot_jit = mlx_loop["build_post_slot_jit"]
-        (
-            init_notr_sum_fn,
-            accum_notr_step_fn,
-            finalize_avg_mlx_fn,
-            build_snap_pstate_fn,
-        ) = mlx_loop["get_mlx_frame_fns"](
-            inner_steps, output_selection, output_averages
+    if use_mlx_out3d_defer:
+        from jcm.physics.clouds.lohmann_2m.types import (
+            HeterogeneousFreezingAerosol,
         )
-        mps_dev = runtime.device()
 
-        def _resolve_sync_tr() -> tuple[int, ...]:
-            needed_tr = get_needed_state_tr_indices(model.physics, tracer_keys)
-            if needed_tr is None:
-                return tuple(range(n_tr))
-            return tuple(sorted(base_sync_tr_set | set(needed_tr)))
+        ph_3d = jnp.zeros_like(z_col)
+        ph_1d = jnp.zeros_like(z_col[0])
+        mlx_ph_ids = frozenset({id(ph_3d), id(ph_1d)})
+        mlx_out3d_placeholders = {
+            "cld_3d": ph_3d,
+            "cld_1d": ph_1d,
+            "freezing_aerosol": HeterogeneousFreezingAerosol(
+                *(ph_3d for _ in range(8))
+            ),
+            "cirrus_aerosol_number": ph_3d,
+        }
 
-        def _build_state_tr_tup(
-            sync_tr_idx: tuple[int, ...],
-            sync_cols: tuple[jax.Array, ...],
-            z_col: jax.Array,
-        ) -> tuple[jax.Array, ...]:
-            arrs = [z_col] * n_tr
-            for pos, tr_i in enumerate(sync_tr_idx):
-                arrs[tr_i] = sync_cols[pos]
-            return tuple(arrs)
-
-        x_modal = x.replace(tracers={})
-        x_raw_init_j = mlx_loop["pack_init_tracers_jit"](x)
-        dp_init_j = (
-            dy_b["column_weight_fn"](x_modal) if has_mcp else None
-        )
-        x_raw_mx = mx.from_dlpack(np.array(x_raw_init_j, copy=False))
-        del x_raw_init_j
-
-        sync_tr_idx = _resolve_sync_tr()
-        state_tr_mx, raw_coupled_mx, sync_tr_mx = sl_metal.init_clean_nodal_mlx(
-            x_raw_mx,
-            dp_init_j,
-            nonneg_canon_mask=nonneg_canon_mask,
-            has_mcp=has_mcp,
-            raw_coupled_canon_indices=raw_coupled_canon_indices,
-            sync_tr_indices=sync_tr_idx,
-        )
-        eval_init = [x_raw_mx, state_tr_mx, raw_coupled_mx]
-        if sync_tr_mx is not None:
-            eval_init.append(sync_tr_mx)
-        mx.eval(*eval_init)
-
-        raw_coupled_j = jax.device_put(
-            np.array(raw_coupled_mx, copy=False), mps_dev
-        )
-        pstate_notr, extra, z_col = project_notr_jit(x_modal, raw_coupled_j)
-        if sync_tr_mx is not None:
-            sync_tr_j = jax.device_put(
-                np.array(sync_tr_mx, copy=False), mps_dev
+    global_step_idx = 0
+    prev_conv_raw_mx = None
+    prev_kh_mx = None
+    prev_tke_thv_mx = None
+    prev_x0_sync_mx = None
+    prev_post_temp_mx = None
+    prev_post_valid = False
+    sync_x0_names = loop["sync_x0_names"]
+    x0_pos_map = {nm: i for i, nm in enumerate(sync_x0_names)}
+    unpack_coupled_x0_jit = loop["unpack_coupled_x0_jit"]
+    coupled_only_contiguous = coupled_pos_in_x0 == tuple(
+        range(len(coupled_pos_in_x0))
+    )
+    need_jax_post_slot = loop["need_jax_post_slot"] or (not use_mlx_out3d_defer)
+    rad_step_host: int | None = None
+    if isinstance(ps, dict):
+        rad_init = ps.get("radiation")
+        if rad_init is not None and hasattr(rad_init, "step"):
+            rs_v = rad_init.step
+            rad_step_host = (
+                int(rs_v)
+                if isinstance(rs_v, (int, np.integer))
+                else int(np.asarray(rs_v).reshape(-1)[0])
             )
-            sync_cols, nn_3d_tup = get_unpack_sync_fn(sync_tr_idx)(sync_tr_j)
-        else:
-            sync_cols, nn_3d_tup = (), ()
-        state_tr_tup = _build_state_tr_tup(sync_tr_idx, sync_cols, z_col)
-
-        use_mlx_out3d_defer = (
-            output_averages and not have_snapshots and not have_observers
-        )
-        mlx_out3d_placeholders: dict[str, Any] | None = None
-        if use_mlx_out3d_defer:
-            from jcm.physics.clouds.lohmann_2m.types import (
-                HeterogeneousFreezingAerosol,
+        vd_init = ps.get("vertical_diffusion")
+        if vd_init is not None:
+            prev_tke_thv_mx = mx.stack(
+                [
+                    mx.array(
+                        np.array(vd_init.tke, copy=False)
+                        .reshape(nlev, ncols)
+                        .astype(np.float32, copy=False)
+                    ),
+                    mx.array(
+                        np.array(vd_init.thv_variance, copy=False)
+                        .reshape(nlev, ncols)
+                        .astype(np.float32, copy=False)
+                    ),
+                ],
+                axis=0,
             )
-
-            ph_3d = jnp.zeros_like(z_col)
-            ph_1d = jnp.zeros_like(z_col[0])
-            mlx_ph_ids = frozenset({id(ph_3d), id(ph_1d)})
-            mlx_out3d_placeholders = {
-                "cld_3d": ph_3d,
-                "cld_1d": ph_1d,
-                "freezing_aerosol": HeterogeneousFreezingAerosol(
-                    *(ph_3d for _ in range(8))
-                ),
-                "cirrus_aerosol_number": ph_3d,
-            }
-
-        global_step_idx = 0
-        prev_conv_raw_mx = None
-        prev_kh_mx = None
-        prev_tke_thv_mx = None
-        prev_x0_sync_mx = None
-        prev_post_temp_mx = None
-        prev_post_valid = False
-        sync_x0_names = mlx_loop["sync_x0_names"]
-        x0_pos_map = {nm: i for i, nm in enumerate(sync_x0_names)}
-        unpack_coupled_x0_jit = mlx_loop["unpack_coupled_x0_jit"]
-        coupled_only_contiguous = coupled_pos_in_x0 == tuple(
-            range(len(coupled_pos_in_x0))
-        )
-        need_jax_post_slot = mlx_loop["need_jax_post_slot"] or (
-            not use_mlx_out3d_defer
-        )
-        rad_step_host: int | None = None
-        if isinstance(ps, dict):
-            rad_init = ps.get("radiation")
-            if rad_init is not None and hasattr(rad_init, "step"):
-                rs_v = rad_init.step
-                rad_step_host = (
-                    int(rs_v)
-                    if isinstance(rs_v, (int, np.integer))
-                    else int(np.asarray(rs_v).reshape(-1)[0])
-                )
-            vd_init = ps.get("vertical_diffusion")
-            if vd_init is not None:
-                prev_tke_thv_mx = mx.stack(
-                    [
-                        mx.array(
-                            np.array(vd_init.tke, copy=False)
-                            .reshape(nlev, ncols)
-                            .astype(np.float32, copy=False)
-                        ),
-                        mx.array(
-                            np.array(vd_init.thv_variance, copy=False)
-                            .reshape(nlev, ncols)
-                            .astype(np.float32, copy=False)
-                        ),
-                    ],
-                    axis=0,
-                )
-                prev_kh_mx = mx.array(
-                    np.array(vd_init.kh, copy=False)
+            prev_kh_mx = mx.array(
+                np.array(vd_init.kh, copy=False)
+                .reshape(nlev, ncols)
+                .astype(np.float32, copy=False)
+            )
+            mx.eval(prev_tke_thv_mx, prev_kh_mx)
+        if has_post_anchor and POST_PHYSICS_STATE_KEY in ps:
+            pps_init = ps[POST_PHYSICS_STATE_KEY]
+            pps_v = pps_init["valid"]
+            pps_valid_f = (
+                float(pps_v)
+                if isinstance(pps_v, (bool, int, float, np.number, np.bool_))
+                else float(np.asarray(pps_v))
+            )
+            if pps_valid_f > 0.5:
+                prev_post_valid = True
+                prev_post_temp_mx = mx.array(
+                    np.array(pps_init["temperature"], copy=False)
                     .reshape(nlev, ncols)
                     .astype(np.float32, copy=False)
                 )
-                mx.eval(prev_tke_thv_mx, prev_kh_mx)
-            if has_post_anchor and POST_PHYSICS_STATE_KEY in ps:
-                pps_init = ps[POST_PHYSICS_STATE_KEY]
-                pps_v = pps_init["valid"]
-                pps_valid_f = (
-                    float(pps_v)
-                    if isinstance(pps_v, (bool, int, float, np.number, np.bool_))
-                    else float(np.asarray(pps_v))
-                )
-                if pps_valid_f > 0.5:
-                    prev_post_valid = True
-                    prev_post_temp_mx = mx.array(
-                        np.array(pps_init["temperature"], copy=False)
-                        .reshape(nlev, ncols)
-                        .astype(np.float32, copy=False)
-                    )
-                    if sync_x0_names:
-                        s_rows = [
-                            mx.array(
-                                np.array(
-                                    pps_init["specific_humidity"]
-                                    if nm == "specific_humidity"
-                                    else pps_init["tracers"][nm],
-                                    copy=False,
-                                )
-                                .reshape(nlev, ncols)
-                                .astype(np.float32, copy=False)
+                if sync_x0_names:
+                    s_rows = [
+                        mx.array(
+                            np.array(
+                                pps_init["specific_humidity"]
+                                if nm == "specific_humidity"
+                                else pps_init["tracers"][nm],
+                                copy=False,
                             )
-                            for nm in sync_x0_names
-                        ]
-                        prev_x0_sync_mx = mx.stack(s_rows, axis=0)
-                        mx.eval(prev_post_temp_mx, prev_x0_sync_mx)
-                    else:
-                        mx.eval(prev_post_temp_mx)
+                            .reshape(nlev, ncols)
+                            .astype(np.float32, copy=False)
+                        )
+                        for nm in sync_x0_names
+                    ]
+                    prev_x0_sync_mx = mx.stack(s_rows, axis=0)
+                    mx.eval(prev_post_temp_mx, prev_x0_sync_mx)
+                else:
+                    mx.eval(prev_post_temp_mx)
 
-        post_slot_stub = None
-        if has_post_anchor and not need_jax_post_slot:
-            slot_names_stub = model.physics._slot_names()
-            post_slot_stub = {
-                "temperature": z_col,
-                "specific_humidity": z_col,
-                "tracers": {
-                    nm: z_col
-                    for nm in slot_names_stub
-                    if nm not in ("temperature", "specific_humidity")
-                },
-                "valid": jnp.ones((), dtype=z_col.dtype),
-            }
+    post_slot_stub = None
+    if has_post_anchor and not need_jax_post_slot:
+        post_slot_stub = {
+            "temperature": z_col,
+            "specific_humidity": z_col,
+            "tracers": {
+                nm: z_col
+                for nm in model.physics._slot_names()
+                if nm not in ("temperature", "specific_humidity")
+            },
+            "valid": jnp.ones((), dtype=z_col.dtype),
+        }
 
-        for outer_idx in range(outer_steps):
-            interval_start = clock
-            extra_start = extra
-            diag_acc = None
-            x_sum_notr = None
-            x_tr_sum_mx = None
-            mlx_out3d_accum: dict[str, Any] | None = (
-                {} if use_mlx_out3d_defer else None
+    for outer_idx in range(outer_steps):
+        interval_start = clock
+        extra_start = extra
+        diag_acc = None
+        x_sum_notr = None
+        x_tr_sum_mx = None
+        mlx_out3d_accum: dict[str, Any] | None = {} if use_mlx_out3d_defer else None
+        if output_averages:
+            x_sum_notr = init_notr_sum_fn(pstate_notr)
+            x_tr_sum_mx = mx.zeros((n_nodal, nlev, ncols), dtype=mx.float32)
+            mx.eval(x_tr_sum_mx)
+            diag_acc = _MpsDiagAccumulator(
+                frames.prune_excluded,
+                frames.select_physics,
+                inner_steps,
+                placeholder_ids=mlx_ph_ids,
             )
-            if output_averages:
-                x_sum_notr = init_notr_sum_fn(pstate_notr)
-                x_tr_sum_mx = mx.zeros((n_nodal, nlev, ncols), dtype=mx.float32)
-                mx.eval(x_tr_sum_mx)
-                prune_excluded_fn, select_physics_fn = avg_or_snap_aux
-                diag_acc = _MpsDiagAccumulator(
-                    prune_excluded_fn,
-                    select_physics_fn,
-                    inner_steps,
-                    placeholder_ids=mlx_ph_ids,
-                )
 
-            for i_inner in range(inner_steps):
-                solar_host = _solar_host_from_clock(days_host, seconds_host)
-                forcing_now, clock_next, step_next = forcing_selector.step(
-                    clock, step_count, days_host, seconds_host
-                )
-                days_host, seconds_host = divmod(
-                    days_host * SECONDS_PER_DAY + seconds_host + dt_seconds,
-                    SECONDS_PER_DAY,
-                )
-                ps_in = (
-                    {**ps, "_dycore_fields": extra}
-                    if model._dycore_field_names
-                    else ps
-                )
-                is_final_step = (
-                    outer_idx == outer_steps - 1 and i_inner == inner_steps - 1
-                )
-                mlx_bridge = {
-                    "tracer_keys": tracer_keys,
-                    "tr_idx_map": tr_idx_map,
-                    "state_tr_mx": state_tr_mx,
-                    "state_tr_tup": state_tr_tup,
-                    "nonneg_tr_indices": nonneg_tr_indices,
-                    "prev_conv_raw_mx": prev_conv_raw_mx,
-                    "prev_kh_mx": prev_kh_mx,
-                    "prev_tke_thv_mx": prev_tke_thv_mx,
-                    "prev_x0_sync_mx": prev_x0_sync_mx,
-                    "prev_post_temp_mx": prev_post_temp_mx,
-                    "prev_post_valid": prev_post_valid,
-                    "x0_pos_map": x0_pos_map,
-                    "rad_step_int": rad_step_host,
-                    "solar_host": solar_host,
-                    "materialize_final_carry": is_final_step,
+        for i_inner in range(inner_steps):
+            solar_host = _solar_host_from_clock(days_host, seconds_host)
+            forcing_now, clock_next, step_next = forcing_selector.step(
+                clock, step_count, days_host, seconds_host
+            )
+            days_host, seconds_host = divmod(
+                days_host * SECONDS_PER_DAY + seconds_host + dt_seconds,
+                SECONDS_PER_DAY,
+            )
+            ps_in = (
+                {**ps, "_dycore_fields": extra}
+                if model._dycore_field_names
+                else ps
+            )
+            is_final_step = (
+                outer_idx == outer_steps - 1 and i_inner == inner_steps - 1
+            )
+            mlx_bridge = {
+                "tracer_keys": tracer_keys,
+                "tr_idx_map": tr_idx_map,
+                "state_tr_mx": state_tr_mx,
+                "state_tr_tup": state_tr_tup,
+                "nonneg_tr_indices": nonneg_tr_indices,
+                "prev_conv_raw_mx": prev_conv_raw_mx,
+                "prev_kh_mx": prev_kh_mx,
+                "prev_tke_thv_mx": prev_tke_thv_mx,
+                "prev_x0_sync_mx": prev_x0_sync_mx,
+                "prev_post_temp_mx": prev_post_temp_mx,
+                "prev_post_valid": prev_post_valid,
+                "x0_pos_map": x0_pos_map,
+                "rad_step_int": rad_step_host,
+                "solar_host": solar_host,
+                "materialize_final_carry": is_final_step,
+            }
+            if rad_step_host is not None:
+                rad_step_host += 1
+            if mlx_out3d_accum is not None:
+                mlx_bridge["mlx_out3d_accum"] = mlx_out3d_accum
+                mlx_bridge["mlx_out3d_placeholders"] = mlx_out3d_placeholders
+            tend_partial, acc_tr_mx, raw_carry = compute_tendencies(
+                model.physics,
+                pstate_notr,
+                forcing_now,
+                model.terrain,
+                ps_in,
+                selection=selection,
+                mlx_bridge=mlx_bridge,
+            )
+            prev_conv_raw_mx = mlx_bridge.get("next_conv_raw_mx")
+            prev_kh_mx = mlx_bridge.get("next_kh_mx")
+            prev_tke_thv_mx = mlx_bridge.get("next_tke_thv_mx", prev_tke_thv_mx)
+            pstate_verify = pstate_notr.copy(
+                tracers={
+                    nonneg_tr_names[i]: nn_3d_tup[i]
+                    for i in range(len(nonneg_tr_names))
                 }
-                if rad_step_host is not None:
-                    rad_step_host += 1
-                if mlx_out3d_accum is not None:
-                    mlx_bridge["mlx_out3d_accum"] = mlx_out3d_accum
-                    mlx_bridge["mlx_out3d_placeholders"] = (
-                        mlx_out3d_placeholders
-                    )
-                tend_partial, acc_tr_mx, raw_carry = (
-                    compute_tendencies_columns_mps(
-                        model.physics,
-                        pstate_notr,
-                        forcing_now,
-                        model.terrain,
-                        ps_in,
-                        mlx_bridge=mlx_bridge,
-                    )
-                )
-                prev_conv_raw_mx = mlx_bridge.get("next_conv_raw_mx")
-                prev_kh_mx = mlx_bridge.get("next_kh_mx")
-                prev_tke_thv_mx = mlx_bridge.get(
-                    "next_tke_thv_mx", prev_tke_thv_mx
-                )
-                pstate_verify = pstate_notr.copy(
-                    tracers={
-                        nonneg_tr_names[i]: nn_3d_tup[i]
-                        for i in range(len(nonneg_tr_names))
-                    }
-                )
-                app_tend, ps_next, _, capped_water_col = surgical_verifier(
-                    pstate_verify, tend_partial, raw_carry
-                )
-                capped_water_mx = mx.from_dlpack(
-                    np.array(capped_water_col, copy=False)
-                )
-                x0_s2_mx, x0_sync_mx = sl_metal.advance_x0_nodal_mlx(
-                    x_raw_mx,
-                    acc_tr_mx,
-                    capped_water_mx,
-                    dt_f=dt_float,
-                    capped_canon_indices=capped_canon_indices,
-                    canon_to_stage2_perm=dy_b["canon_to_stage2_perm"],
-                    sync_x0_canon_indices=sync_x0_canon_indices,
-                    nlev=nlev,
-                    nlon=nlon,
-                    nlat=nlat,
-                )
-                del acc_tr_mx, capped_water_mx
-                want_full_sync_j = has_post_anchor and (
-                    is_final_step or need_jax_post_slot
-                )
-                if x0_sync_mx is not None:
-                    if (
-                        not want_full_sync_j
-                        and coupled_only_contiguous
-                        and len(coupled_pos_in_x0) > 0
-                    ):
-                        coupled_sub_mx = x0_sync_mx[: len(coupled_pos_in_x0)]
-                        mx.eval(x0_s2_mx, x0_sync_mx, coupled_sub_mx)
-                        x0_sync_j = None
-                        coupled_j = jax.device_put(
-                            np.array(coupled_sub_mx, copy=False), mps_dev
-                        )
-                        coupled_x0_tup = unpack_coupled_x0_jit(coupled_j)
-                    else:
-                        mx.eval(x0_s2_mx, x0_sync_mx)
-                        x0_sync_j = jax.device_put(
-                            np.array(x0_sync_mx, copy=False), mps_dev
-                        )
-                        if coupled_only_contiguous and len(coupled_pos_in_x0) > 0:
-                            coupled_x0_tup = unpack_coupled_x0_jit(x0_sync_j)
-                        else:
-                            coupled_x0_tup = tuple(
-                                x0_sync_j[pos] for pos in coupled_pos_in_x0
-                            )
-                else:
-                    mx.eval(x0_s2_mx)
+            )
+            app_tend, ps_next, _, capped_water_col = tendency_verifier(
+                pstate_verify, tend_partial, raw_carry
+            )
+            capped_water_mx = mx.from_dlpack(np.array(capped_water_col, copy=False))
+            x0_s2_mx, x0_sync_mx = sl_metal.advance_x0_nodal_mlx(
+                x_raw_mx,
+                acc_tr_mx,
+                capped_water_mx,
+                dt_f=dt_float,
+                capped_canon_indices=capped_canon_indices,
+                canon_to_stage2_perm=dy_b["canon_to_stage2_perm"],
+                sync_x0_canon_indices=sync_x0_canon_indices,
+                nlev=nlev,
+                nlon=nlon,
+                nlat=nlat,
+            )
+            del acc_tr_mx, capped_water_mx
+            want_full_sync_j = has_post_anchor and (
+                is_final_step or need_jax_post_slot
+            )
+            if x0_sync_mx is not None:
+                if (
+                    not want_full_sync_j
+                    and coupled_only_contiguous
+                    and len(coupled_pos_in_x0) > 0
+                ):
+                    coupled_sub_mx = x0_sync_mx[: len(coupled_pos_in_x0)]
+                    mx.eval(x0_s2_mx, x0_sync_mx, coupled_sub_mx)
                     x0_sync_j = None
-                    coupled_x0_tup = ()
-
-                (
-                    next_m,
-                    w_new,
-                    dp_new,
-                    combined_mx,
-                    glob_tar_mx,
-                    post_temp_col,
-                ) = dy_b["step_mlx"](
-                    x_modal,
-                    app_tend.u_wind,
-                    app_tend.v_wind,
-                    app_tend.temperature,
-                    x0_s2_mx,
-                    coupled_x0_tup,
-                    want_post_temp=has_post_anchor,
-                )
-                del x0_s2_mx
-                if has_post_anchor:
-                    prev_post_valid = True
-                    prev_post_temp_mx = mx.from_dlpack(
-                        np.array(post_temp_col, copy=False)
+                    coupled_j = jax.device_put(
+                        np.array(coupled_sub_mx, copy=False), mps_dev
                     )
-                    if x0_sync_mx is not None and sync_x0_names:
-                        prev_x0_sync_mx = x0_sync_mx.reshape(
-                            len(sync_x0_names), nlev, ncols
-                        )
-                    if want_full_sync_j:
-                        post_slot = build_post_slot_jit(
-                            x0_sync_j, post_temp_col
-                        )
-                        ps_next = {**ps_next, POST_PHYSICS_STATE_KEY: post_slot}
-                    else:
-                        ps_next = {
-                            **ps_next,
-                            POST_PHYSICS_STATE_KEY: post_slot_stub,
-                        }
-
-                sync_tr_idx = _resolve_sync_tr()
-                (
-                    x_raw_mx,
-                    state_tr_mx,
-                    x_tr_sum_mx,
-                    raw_coupled_mx,
-                    sync_tr_mx,
-                ) = sl_metal.finish_step_nodal_mlx(
-                    combined_mx,
-                    glob_tar_mx,
-                    w_new,
-                    dp_new,
-                    n_dyn=dy_b["n_dyn"],
-                    n_nolow=dy_b["n_nolow"],
-                    canon_to_stage2_perm=dy_b["canon_to_stage2_perm"],
-                    nonneg_canon_mask=nonneg_canon_mask,
-                    has_mcp=has_mcp,
-                    raw_coupled_canon_indices=raw_coupled_canon_indices,
-                    sync_tr_indices=sync_tr_idx,
-                    x_tr_sum_mx=x_tr_sum_mx if output_averages else None,
-                )
-                del combined_mx
-                eval_end = [x_raw_mx, state_tr_mx, raw_coupled_mx]
-                if x_tr_sum_mx is not None:
-                    eval_end.append(x_tr_sum_mx)
-                if sync_tr_mx is not None:
-                    eval_end.append(sync_tr_mx)
-                mx.eval(*eval_end)
-
-                raw_coupled_j = jax.device_put(
-                    np.array(raw_coupled_mx, copy=False), mps_dev
-                )
-                pstate_notr, extra, z_col = project_notr_jit(
-                    next_m, raw_coupled_j
-                )
-                if sync_tr_mx is not None:
-                    sync_tr_j = jax.device_put(
-                        np.array(sync_tr_mx, copy=False), mps_dev
-                    )
-                    sync_cols, nn_3d_tup = get_unpack_sync_fn(sync_tr_idx)(
-                        sync_tr_j
-                    )
+                    coupled_x0_tup = unpack_coupled_x0_jit(coupled_j)
                 else:
-                    sync_cols, nn_3d_tup = (), ()
-                state_tr_tup = _build_state_tr_tup(
-                    sync_tr_idx, sync_cols, z_col
-                )
-
-                if output_averages:
-                    x_sum_notr = accum_notr_step_fn(x_sum_notr, pstate_notr)
-                    diag_acc.add(ps_next)
-                    if (
-                        have_snapshots
-                        and ((i_inner + 1) % snapshot_stride) == 0
-                    ):
-                        for nm in snapshot_fields:
-                            val = _resolve_snap(ps_next, nm)
-                            snap_dict_lists[nm].append(
-                                val.astype(
-                                    jnp.result_type(val.dtype, jnp.float32)
-                                )
-                            )
-
-                if have_observers:
-                    obs_x_step = tree_map(
-                        lambda a, idx=global_step_idx: a[idx], observer_xs
+                    mx.eval(x0_s2_mx, x0_sync_mx)
+                    x0_sync_j = jax.device_put(
+                        np.array(x0_sync_mx, copy=False), mps_dev
                     )
-                    obs_list.append(observe_step_jit(ps_next, obs_x_step))
-
-                x_modal = next_m
-                ps = ps_next
-                clock = clock_next
-                step_count = step_next
-                global_step_idx += 1
-
-            if output_averages:
-                avg_tr_mx = x_tr_sum_mx * np.float32(1.0 / float(inner_steps))
-                mx.eval(avg_tr_mx)
-                avg_tr_j = jax.device_put(
-                    np.array(avg_tr_mx, copy=False), mps_dev
-                )
-                del avg_tr_mx, x_tr_sum_mx
-                avg_diag_raw = diag_acc.finalize()
-                avg_dyn, avg_diag = finalize_avg_mlx_fn(
-                    x_sum_notr, avg_tr_j, avg_diag_raw, extra_start, extra
-                )
-                if mlx_out3d_accum:
-                    avg_diag = _apply_mlx_out3d_accum(
-                        avg_diag, mlx_out3d_accum, inner_steps, mps_dev
-                    )
-                pred_frames.append(
-                    Predictions(dynamics=avg_dyn, physics=avg_diag, times=None)
-                )
-                midpoint_offset = inner_steps * dt_seconds // 2
-                midpoint_days, midpoint_seconds = divmod(
-                    midpoint_offset, SECONDS_PER_DAY
-                )
-                midpoint = interval_start + jdt.Timedelta(
-                    days=jnp.int32(midpoint_days),
-                    seconds=jnp.int32(midpoint_seconds),
-                )
+                    if coupled_only_contiguous and len(coupled_pos_in_x0) > 0:
+                        coupled_x0_tup = unpack_coupled_x0_jit(x0_sync_j)
+                    else:
+                        coupled_x0_tup = tuple(
+                            x0_sync_j[pos] for pos in coupled_pos_in_x0
+                        )
             else:
-                mx.eval(state_tr_mx)
-                state_tr_j = jax.device_put(
-                    np.array(state_tr_mx, copy=False), mps_dev
-                )
-                pstate_snap = build_snap_pstate_fn(pstate_notr, state_tr_j)
-                snap_dyn, snap_diag = avg_or_snap_aux(pstate_snap, ps, extra)
-                pred_frames.append(
-                    Predictions(
-                        dynamics=snap_dyn, physics=snap_diag, times=None
+                mx.eval(x0_s2_mx)
+                x0_sync_j = None
+                coupled_x0_tup = ()
+
+            (
+                next_m,
+                w_new,
+                dp_new,
+                combined_mx,
+                glob_tar_mx,
+                post_temp_col,
+            ) = dy_b["step_mlx"](
+                x_modal,
+                app_tend.u_wind,
+                app_tend.v_wind,
+                app_tend.temperature,
+                x0_s2_mx,
+                coupled_x0_tup,
+                want_post_temp=has_post_anchor,
+            )
+            del x0_s2_mx
+            if has_post_anchor:
+                prev_post_valid = True
+                prev_post_temp_mx = mx.from_dlpack(np.array(post_temp_col, copy=False))
+                if x0_sync_mx is not None and sync_x0_names:
+                    prev_x0_sync_mx = x0_sync_mx.reshape(
+                        len(sync_x0_names), nlev, ncols
                     )
-                )
-                midpoint = clock
+                if want_full_sync_j:
+                    post_slot = build_post_slot_jit(x0_sync_j, post_temp_col)
+                    ps_next = {**ps_next, POST_PHYSICS_STATE_KEY: post_slot}
+                else:
+                    ps_next = {**ps_next, POST_PHYSICS_STATE_KEY: post_slot_stub}
 
-            midpoint_frames.append(midpoint)
-            bounds_frames.append(_datetime_pair(interval_start, clock))
+            sync_tr_idx = _resolve_sync_tr()
+            (
+                x_raw_mx,
+                state_tr_mx,
+                x_tr_sum_mx,
+                raw_coupled_mx,
+                sync_tr_mx,
+            ) = sl_metal.finish_step_nodal_mlx(
+                combined_mx,
+                glob_tar_mx,
+                w_new,
+                dp_new,
+                n_dyn=dy_b["n_dyn"],
+                n_nolow=dy_b["n_nolow"],
+                canon_to_stage2_perm=dy_b["canon_to_stage2_perm"],
+                nonneg_canon_mask=nonneg_canon_mask,
+                has_mcp=has_mcp,
+                raw_coupled_canon_indices=raw_coupled_canon_indices,
+                sync_tr_indices=sync_tr_idx,
+                x_tr_sum_mx=x_tr_sum_mx if output_averages else None,
+            )
+            del combined_mx
+            eval_end = [x_raw_mx, state_tr_mx, raw_coupled_mx]
+            if x_tr_sum_mx is not None:
+                eval_end.append(x_tr_sum_mx)
+            if sync_tr_mx is not None:
+                eval_end.append(sync_tr_mx)
+            mx.eval(*eval_end)
 
-        mx.eval(x_raw_mx)
-        x_raw_final_j = jax.device_put(np.array(x_raw_mx, copy=False), mps_dev)
-        x = mlx_loop["unpack_final_tracers_jit"](x_modal, x_raw_final_j)
-        del x_raw_mx, state_tr_mx
-    else:
-        pstate_clamped, extra = project_state_fn(x)
-        global_step_idx = 0
-        prev_conv_raw_mx = None
-        prev_kh_mx = None
-        for outer_idx in range(outer_steps):
-            interval_start = clock
-            extra_start = extra
-            diag_acc = None
-            if output_averages:
-                x_sum = init_accum_fn(pstate_clamped)
-                prune_excluded_fn, select_physics_fn = avg_or_snap_aux
-                diag_acc = _MpsDiagAccumulator(
-                    prune_excluded_fn,
-                    select_physics_fn,
-                    inner_steps,
-                    placeholder_ids=mlx_ph_ids,
-                )
-
-            for i_inner in range(inner_steps):
-                forcing_now, clock_next, step_next = forcing_selector.step(
-                    clock, step_count, days_host, seconds_host
-                )
-                days_host, seconds_host = divmod(
-                    days_host * SECONDS_PER_DAY + seconds_host + dt_seconds,
-                    SECONDS_PER_DAY,
-                )
-                ps_in = (
-                    {**ps, "_dycore_fields": extra}
-                    if model._dycore_field_names
-                    else ps
-                )
-                raw_tend, raw_carry = model.physics.compute_tendencies(
-                    pstate_clamped,
-                    forcing_now,
-                    model.terrain,
-                    prev_physics_data=ps_in,
-                )
-                phys_tend, ps_next = finalize_step_fn(
-                    x, pstate_clamped, raw_tend, raw_carry
-                )
-                x_next = model.dycore.step(x, phys_tend)
-                pstate_next, extra_next = project_state_fn(x_next)
-
-                if output_averages:
-                    x_sum = accum_dyn_step_fn(x_sum, pstate_next)
-                    diag_acc.add(ps_next)
-                    if (
-                        have_snapshots
-                        and ((i_inner + 1) % snapshot_stride) == 0
-                    ):
-                        for nm in snapshot_fields:
-                            val = _resolve_snap(ps_next, nm)
-                            snap_dict_lists[nm].append(
-                                val.astype(
-                                    jnp.result_type(val.dtype, jnp.float32)
-                                )
-                            )
-
-                if have_observers:
-                    obs_x_step = tree_map(
-                        lambda a, idx=global_step_idx: a[idx], observer_xs
-                    )
-                    obs_list.append(observe_step_jit(ps_next, obs_x_step))
-
-                x = x_next
-                ps = ps_next
-                clock = clock_next
-                step_count = step_next
-                pstate_clamped = pstate_next
-                extra = extra_next
-                global_step_idx += 1
-
-            if output_averages:
-                avg_diag_raw = diag_acc.finalize()
-                avg_dyn, avg_diag = finalize_frame_avg_fn(
-                    x_sum, avg_diag_raw, extra_start, extra
-                )
-                pred_frames.append(
-                    Predictions(dynamics=avg_dyn, physics=avg_diag, times=None)
-                )
-                midpoint_offset = inner_steps * dt_seconds // 2
-                midpoint_days, midpoint_seconds = divmod(
-                    midpoint_offset, SECONDS_PER_DAY
-                )
-                midpoint = interval_start + jdt.Timedelta(
-                    days=jnp.int32(midpoint_days),
-                    seconds=jnp.int32(midpoint_seconds),
-                )
+            raw_coupled_j = jax.device_put(
+                np.array(raw_coupled_mx, copy=False), mps_dev
+            )
+            pstate_notr, extra, z_col = project_notr_jit(next_m, raw_coupled_j)
+            if sync_tr_mx is not None:
+                sync_tr_j = jax.device_put(np.array(sync_tr_mx, copy=False), mps_dev)
+                sync_cols, nn_3d_tup = get_unpack_sync_fn(sync_tr_idx)(sync_tr_j)
             else:
-                snap_dyn, snap_diag = avg_or_snap_aux(
-                    pstate_clamped, ps, extra
-                )
-                pred_frames.append(
-                    Predictions(
-                        dynamics=snap_dyn, physics=snap_diag, times=None
-                    )
-                )
-                midpoint = clock
+                sync_cols, nn_3d_tup = (), ()
+            state_tr_tup = _build_state_tr_tup(sync_tr_idx, sync_cols, z_col)
 
-            midpoint_frames.append(midpoint)
-            bounds_frames.append(_datetime_pair(interval_start, clock))
+            if output_averages:
+                x_sum_notr = accum_notr_step_fn(x_sum_notr, pstate_notr)
+                diag_acc.add(ps_next)
+                if have_snapshots and ((i_inner + 1) % snapshot_stride) == 0:
+                    for nm in snapshot_fields:
+                        val = _resolve_snap(ps_next, nm)
+                        snap_dict_lists[nm].append(
+                            val.astype(jnp.result_type(val.dtype, jnp.float32))
+                        )
 
-    predictions = stack_frames_fn(pred_frames, midpoint_frames, bounds_frames)
+            if have_observers:
+                obs_x_step = tree_map(
+                    lambda a, idx=global_step_idx: a[idx], observer_xs
+                )
+                obs_list.append(observe_step_jit(ps_next, obs_x_step))
+
+            x_modal = next_m
+            ps = ps_next
+            clock = clock_next
+            step_count = step_next
+            global_step_idx += 1
+
+        if output_averages:
+            avg_tr_mx = x_tr_sum_mx / np.float32(inner_steps)
+            mx.eval(avg_tr_mx)
+            avg_tr_j = jax.device_put(np.array(avg_tr_mx, copy=False), mps_dev)
+            del avg_tr_mx, x_tr_sum_mx
+            avg_diag_raw = diag_acc.finalize()
+            avg_dyn, avg_diag = finalize_avg_mlx_fn(
+                x_sum_notr, avg_tr_j, avg_diag_raw, extra_start, extra
+            )
+            if mlx_out3d_accum:
+                avg_diag = _apply_mlx_out3d_accum(
+                    avg_diag, mlx_out3d_accum, inner_steps, mps_dev
+                )
+            pred_frames.append(
+                Predictions(dynamics=avg_dyn, physics=avg_diag, times=None)
+            )
+            # The traced clock holds whole seconds, so an odd-length
+            # interval's half-second midpoint is floored; the exact label is
+            # recomputed from the bounds on the host.
+            midpoint_days, midpoint_seconds = divmod(
+                inner_steps * dt_seconds // 2, SECONDS_PER_DAY
+            )
+            midpoint = interval_start + jdt.Timedelta(
+                days=jnp.int32(midpoint_days),
+                seconds=jnp.int32(midpoint_seconds),
+            )
+        else:
+            mx.eval(state_tr_mx)
+            state_tr_j = jax.device_put(np.array(state_tr_mx, copy=False), mps_dev)
+            pstate_snap = build_snap_pstate_fn(pstate_notr, state_tr_j)
+            snap_dyn, snap_diag = frames.finalize_snapshot(pstate_snap, ps, extra)
+            pred_frames.append(
+                Predictions(dynamics=snap_dyn, physics=snap_diag, times=None)
+            )
+            midpoint = clock
+
+        midpoint_frames.append(midpoint)
+        bounds_frames.append(_datetime_pair(interval_start, clock))
+
+    mx.eval(x_raw_mx)
+    x_raw_final_j = jax.device_put(np.array(x_raw_mx, copy=False), mps_dev)
+    x = loop["unpack_final_tracers_jit"](x_modal, x_raw_final_j)
+    del x_raw_mx, state_tr_mx
+
+    predictions = frames.stack(pred_frames, midpoint_frames, bounds_frames)
     observations = (
         tree_map(lambda *xs: jnp.stack(xs, axis=0), *obs_list)
         if have_observers
         else None
     )
     snapshots = (
-        {
-            nm: jnp.stack(vals, axis=0)
-            for nm, vals in snap_dict_lists.items()
-        }
+        {nm: jnp.stack(vals, axis=0) for nm, vals in snap_dict_lists.items()}
         if have_snapshots
         else {}
     )
@@ -2643,16 +2213,12 @@ def run_from_state_mps(
             model._traced_params = _first_compiled_params(
                 model.physics, _compile_signature(model), record=True
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — provenance never fails a run
             logger.warning(
-                "provenance: trace-time parameter capture failed",
-                exc_info=True,
-            )
+                "provenance: parameter capture failed", exc_info=True)
             model._traced_params = {}
 
-    for _lf in reversed(jax.tree_util.tree_leaves(predictions)):
-        if hasattr(_lf, "size") and getattr(_lf, "size", 0) > 0 and hasattr(_lf, "dtype"):
-            _ = np.asarray(_lf.reshape(-1)[:1])
-            break
-
+    # JAX dispatches asynchronously; the caller times the chunk by when this
+    # returns, so wait for the last frame (the queue is in order).
+    jax.block_until_ready(jax.tree_util.tree_leaves(predictions)[-1])
     return (x, ps, clock, step_count, predictions, observations, snapshots)

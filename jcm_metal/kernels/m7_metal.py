@@ -1,41 +1,26 @@
-"""Coalesced Apple Silicon Metal kernel for ECHAM-HAM M7 aerosol microphysics.
+"""Fused Metal kernel for ECHAM-HAM M7 aerosol microphysics.
 
-Fuses the host unit conversions (`m7_jax.interface`), full 18-component / 7-mode
-`step_all_soa` core (`average_properties`, `kappa_hydration`, `condensation_sink`,
-`produce_and_condense`, `vehkamaeki` / `kazil_lovejoy` + organic nucleation,
-`dnum_all` coagulation & monolayer coating, `repartition_all` mode transfer, and
-final `kappa_hydration`), inverse unit conversions, and `JamAerosolState`
-assembly into a single register-resident Metal kernel (`1` thread per cell).
-
-Eliminates ~80 separate 3-D `Gather` dispatches (`lut_kappa` + 32-corner PARNUC)
-and 33 `OptimizationBarrier` kernel splits across `(nlev, ncols)` on `jax-mps`
-without modifying the upstream `m7_jax` package. Used only for concrete
-(non-traced) float32 forward execution on `mps`; `@jax.jit`, `jax.grad`,
-chunked, and float64 calls use `m7_jax.model.step_all_soa` unchanged.
+Fuses the host unit conversions (``m7_jax.interface``), the full 18-component,
+seven-mode ``step_all_soa`` core (``average_properties``, ``kappa_hydration``,
+``condensation_sink``, ``produce_and_condense``, ``vehkamaeki`` /
+``kazil_lovejoy`` and organic nucleation, ``dnum_all`` coagulation and
+monolayer coating, ``repartition_all`` mode transfer, and the final
+``kappa_hydration``), the inverse unit conversions and the ``JamAerosolState``
+assembly into one register-resident kernel with one thread per cell. The
+tables are uploaded once by the mirror (:mod:`jcm_metal.kernels.m7`), which
+also hands the tracer tendencies on.
 """
 
 from __future__ import annotations
 
 import hashlib
-import math
 from typing import Any
 
-import jax
 import numpy as np
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple, Any] = {}
-_KAPPA_TABLE_CACHE: dict[int, tuple[object, Any]] = {}
-_KAZIL_TABLE_CACHE: dict[int, tuple[object, Any, Any, tuple[int, ...]]] = {}
-_GCR_TABLE_CACHE: dict[int, tuple[object, np.ndarray, Any]] = {}
-# Keyed by ``id`` of the column lat/lon and the cutoff-rigidity table, so each
-# entry holds those objects too and is reused only while they are the ones
-# keyed: a freed array's id can be reused by a different grid.
-_GCR_HORIZ_CACHE: dict[tuple, tuple[Any, Any, Any, Any, Any]] = {}
-_ONE_D_MX_CACHE: dict[tuple[str, int], tuple[object, int, Any]] = {}
-_SPEC_PROPS_CACHE: dict[bytes, Any] = {}
 
 _HEADER = r"""
 #include <metal_stdlib>
@@ -310,43 +295,6 @@ inline void decay_with_source_f32(
 }
 """
 
-
-
-def _get_kappa_mx(kappa_flat_jax: Any) -> Any:
-    key = id(kappa_flat_jax)
-    cached = _KAPPA_TABLE_CACHE.get(key)
-    if cached is not None and cached[0] is kappa_flat_jax:
-        return cached[1]
-    arr_np = np.asarray(kappa_flat_jax)
-    if arr_np.dtype != np.float32:
-        arr_np = arr_np.astype(np.float32)
-    arr_mx = mx.array(arr_np)
-    mx.eval(arr_mx)
-    _KAPPA_TABLE_CACHE[key] = (kappa_flat_jax, arr_mx)
-    return arr_mx
-
-
-def _get_kazil_mx(
-    kazil_axes: Any, kazil_flat: Any
-) -> tuple[Any, Any, tuple[int, ...]]:
-    if kazil_flat is None:
-        dummy = mx.zeros((1,), dtype=mx.float32)
-        mx.eval(dummy)
-        return dummy, dummy, (0, 0, 0, 0, 0)
-    key = id(kazil_flat)
-    cached = _KAZIL_TABLE_CACHE.get(key)
-    if cached is not None and cached[0] is kazil_flat:
-        return cached[1], cached[2], cached[3]
-    axes_np = [np.asarray(ax, dtype=np.float32).reshape(-1) for ax in kazil_axes]
-    lens = tuple(int(a.size) for a in axes_np)
-    axes_mx = mx.array(np.concatenate(axes_np, axis=0))
-    flat_np = np.asarray(kazil_flat)
-    if flat_np.dtype != np.float32:
-        flat_np = flat_np.astype(np.float32)
-    flat_mx = mx.array(flat_np)
-    mx.eval(axes_mx, flat_mx)
-    _KAZIL_TABLE_CACHE[key] = (kazil_flat, axes_mx, flat_mx, lens)
-    return axes_mx, flat_mx, lens
 
 
 def _m7_common_decls(coag_on: int, cond_on: int, nuc_scheme: int, org_scheme: int) -> str:
@@ -1078,138 +1026,62 @@ def _m7_core_body() -> str:
     """.replace("{{", "{").replace("}}", "}")
 
 
-def _get_m7_kernel(coag_on: int, cond_on: int, nuc_scheme: int, org_scheme: int):
-    key = ("m7_standalone", coag_on, cond_on, nuc_scheme, org_scheme)
-    kern = _KERNEL_CACHE.get(key)
-    if kern is not None:
-        return kern
-
-    src = (
-        _m7_common_decls(coag_on, cond_on, nuc_scheme, org_scheme)
-        + """
-        uint c_idx = thread_position_in_grid.x;
-        uint ncell = uint(meta_i[0]);
-        if (c_idx >= ncell) return;
-
-        int n_r = meta_i[1];
-        int n_t = meta_i[2];
-        int n_rh = meta_i[3];
-        int n_k = meta_i[4];
-
-        float dt = params_f[0];
-        float inv_dt = 1.0f / dt;
-        float mw_so4_g = params_f[1];
-        float mw_h2so4_g = params_f[2];
-        float so4_kappa_core = params_f[3];
-        float coat_thresh = params_f[4];
-        float r_log_lo = params_f[5];
-        float r_log_hi = params_f[6];
-        float t_lo = params_f[7];
-        float t_hi = params_f[8];
-        float k_lo = params_f[9];
-        float k_hi = params_f[10];
-        float rh_0 = params_f[11];
-        float rh_1 = params_f[12];
-        float rh_2 = params_f[13];
-
-        float sp_kap_core[5] = { so4_kappa_core, 0.0f, 0.06f, 1.0f, 0.0f };
-
-        float rho = env_in[0 * ncell + c_idx];
-        float temp = env_in[1 * ncell + c_idx];
-        float press = env_in[2 * ncell + c_idx];
-        float rh = env_in[3 * ncell + c_idx];
-        float cloud = env_in[4 * ncell + c_idx];
-        float forest = env_in[5 * ncell + c_idx];
-        bool in_pbl = (env_in[6 * ncell + c_idx] > 0.5f);
-        float ipr = env_in[7 * ncell + c_idx];
-
-        float mass_mmr_in[18];
-        float num_mmr_in[7];
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 18; ++j) {
-            mass_mmr_in[j] = tr_in[uint(j) * ncell + c_idx];
-        }
-        #pragma clang loop unroll(full)
-        for (int m = 0; m < 7; ++m) {
-            num_mmr_in[m] = tr_in[uint(18 + m) * ncell + c_idx];
-        }
-        float h2so4_0 = tr_in[25 * ncell + c_idx];
-        float h2so4_run = tr_in[26 * ncell + c_idx];
-        """
-        + _m7_core_body()
-        + """
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 18; ++j) {
-            tend_out[uint(j) * ncell + c_idx] = (new_mass_mmr[j] - mass_mmr_in[j]) * inv_dt;
-        }
-        #pragma clang loop unroll(full)
-        for (int m = 0; m < 7; ++m) {
-            tend_out[uint(18 + m) * ncell + c_idx] = (new_num_mmr[m] - num_mmr_in[m]) * inv_dt;
-        }
-        tend_out[25 * ncell + c_idx] = (new_h2so4 - h2so4_0) * inv_dt - h2so4_run;
-        """
-    )
-    kern = metal_kernel(
-        name=f"m7_step_c{coag_on}_d{cond_on}_n{nuc_scheme}_o{org_scheme}",
-        input_names=[
-            "meta_i",
-            "params_f",
-            "spec_props",
-            "tr_in",
-            "env_in",
-            "kappa_growth",
-            "kl_axes",
-            "kl_pfr",
-        ],
-        output_names=["tend_out", "jam_out"],
-        header=_HEADER,
-        source=src,
-    )
-    _KERNEL_CACHE[key] = kern
-    return kern
+def upload_kappa_table(growth_flat: np.ndarray) -> Any:
+    """Return the hygroscopic-growth table as a float32 MLX array."""
+    arr = mx.array(np.asarray(growth_flat, dtype=np.float32))
+    mx.eval(arr)
+    return arr
 
 
-def _get_spec_props_mx(spec_props_np: np.ndarray) -> Any:
-    b = spec_props_np.tobytes()
-    cached = _SPEC_PROPS_CACHE.get(b)
-    if cached is not None:
-        return cached
-    arr_mx = mx.array(spec_props_np.astype(np.float32, copy=False))
-    mx.eval(arr_mx)
-    _SPEC_PROPS_CACHE[b] = arr_mx
-    return arr_mx
+def upload_kazil_table(
+    axes: Any, flat: Any
+) -> tuple[Any, Any, tuple[int, ...]]:
+    """Return ``(axes, log-rate table, axis lengths)`` of the Kazil-Lovejoy table.
+
+    With no table (the other nucleation schemes) the arrays are one-element
+    placeholders, since the kernel's signature has them.
+    """
+    if flat is None:
+        dummy = mx.zeros((1,), dtype=mx.float32)
+        mx.eval(dummy)
+        return dummy, dummy, (0, 0, 0, 0, 0)
+    axes_np = [np.asarray(ax, dtype=np.float32).reshape(-1) for ax in axes]
+    lens = tuple(int(a.size) for a in axes_np)
+    axes_mx = mx.array(np.concatenate(axes_np, axis=0))
+    flat_mx = mx.array(np.asarray(flat, dtype=np.float32))
+    mx.eval(axes_mx, flat_mx)
+    return axes_mx, flat_mx, lens
 
 
-def _get_1d_static_mx(tag: str, obj: Any, ncols: int) -> Any:
-    key = (tag, ncols)
-    cached = _ONE_D_MX_CACHE.get(key)
-    if cached is not None and cached[0] is obj and cached[1] == ncols:
-        return cached[2]
-    np_a = np.array(obj, copy=False).reshape(ncols)
-    if np_a.dtype != np.float32:
-        np_a = np_a.astype(np.float32)
-    arr_mx = mx.array(np_a)
-    mx.eval(arr_mx)
-    _ONE_D_MX_CACHE[key] = (obj, ncols, arr_mx)
-    return arr_mx
+def upload_spec_props(spec_props_np: np.ndarray) -> Any:
+    """Return the species density and hygroscopicity table as an MLX array."""
+    arr = mx.array(spec_props_np.astype(np.float32, copy=False))
+    mx.eval(arr)
+    return arr
 
 
-def _get_gcr_table_mx(gcr_table: Any) -> tuple[np.ndarray, Any]:
-    gid = id(gcr_table)
-    cached = _GCR_TABLE_CACHE.get(gid)
-    if cached is not None and cached[0] is gcr_table:
-        return cached[1], cached[2]
+def upload_gcr_table(gcr_table: Any) -> tuple[np.ndarray, Any]:
+    """Return ``(vertical cutoff rigidities, packed ionisation tables)``."""
     vcr_np = np.asarray(gcr_table[0], dtype=np.float32).reshape(-1)
     mcd_np = np.asarray(gcr_table[1], dtype=np.float32).reshape(-1)
     smin_np = np.asarray(gcr_table[2], dtype=np.float32).reshape(-1)
     smax_np = np.asarray(gcr_table[3], dtype=np.float32).reshape(-1)
     packed_mx = mx.array(np.concatenate([mcd_np, smin_np, smax_np], axis=0))
     mx.eval(packed_mx)
-    _GCR_TABLE_CACHE[gid] = (gcr_table, vcr_np, packed_mx)
     return vcr_np, packed_mx
 
 
-def _get_gcr_horiz_mx(
+def column_vector_mx(arr: Any, ncols: int) -> Any:
+    """Return a per-column field as a float32 MLX vector."""
+    np_a = np.array(arr, copy=False).reshape(ncols)
+    if np_a.dtype != np.float32:
+        np_a = np_a.astype(np.float32)
+    arr_mx = mx.array(np_a)
+    mx.eval(arr_mx)
+    return arr_mx
+
+
+def gcr_geomagnetic_columns(
     lat_in: Any,
     lon_in: Any,
     year_f: float,
@@ -1217,16 +1089,11 @@ def _get_gcr_horiz_mx(
     vcr_np: np.ndarray,
     ncols: int,
 ) -> tuple[Any, Any]:
-    key = (id(lat_in), id(lon_in), id(vcr_np), ncols, float(year_f), float(doy_f))
-    cached = _GCR_HORIZ_CACHE.get(key)
-    if (
-        cached is not None
-        and cached[0] is lat_in
-        and cached[1] is lon_in
-        and cached[2] is vcr_np
-    ):
-        return cached[3], cached[4]
+    """Return the cutoff-rigidity table index and weight of each column.
 
+    The geomagnetic field is interpolated in time between HAM's epochs, so the
+    result depends on the date; the columns' geometry does not.
+    """
     epoch_years = np.array(
         (1965.0, 1970.0, 1975.0, 1980.0, 1985.0, 1990.0, 1995.0, 2000.0, 2005.0),
         dtype=np.float32,
@@ -1309,9 +1176,6 @@ def _get_gcr_horiz_mx(
     ivcr0_mx = mx.array(ivcr0)
     zv_mx = mx.array(zv)
     mx.eval(ivcr0_mx, zv_mx)
-    if len(_GCR_HORIZ_CACHE) >= 8:
-        _GCR_HORIZ_CACHE.clear()
-    _GCR_HORIZ_CACHE[key] = (lat_in, lon_in, vcr_np, ivcr0_mx, zv_mx)
     return ivcr0_mx, zv_mx
 
 
@@ -1645,45 +1509,40 @@ def run_m7_step_fused_mlx(
     rho_mx: Any,
     cloud_mx: Any | None,
     ustar_in: Any | None,
-    orog_in: Any | None,
-    forest_in: Any | None,
-    coriolis_in: Any,
-    lat_in: Any | None,
-    lon_in: Any | None,
-    solar_in: Any | None,
-    gcr_table_in: Any | None,
+    orog_mx: Any | None,
+    forest_mx: Any | None,
+    coriolis_mx: Any,
+    gcr_tab_mx: Any | None,
+    gcr_ivcr0_mx: Any | None,
+    gcr_zv_mx: Any | None,
+    psolact_f: float,
     dt_f: float,
     mw_so4_g: float,
     mw_h2so4_g: float,
     so4_kappa_core: float,
     coat_thresh: float,
     kappa_bounds: tuple[float, ...],
-    spec_props_np: np.ndarray,
-    kappa_growth_flat: Any,
+    spec_mx: Any,
+    kappa_mx: Any,
     kappa_dims: tuple[int, int, int, int],
-    kazil_axes: Any,
-    kazil_flat: Any,
+    kl_axes_mx: Any,
+    kl_pfr_mx: Any,
+    kl_lens: tuple[int, ...],
     coag_on: bool,
     cond_on: bool,
     nuc_scheme: int,
     org_scheme: int,
     thermo_consts: tuple[float, float, float, float, float],
-    solar_host: tuple[int, int, float] | None = None,
 ) -> tuple[Any, Any]:
-    """Run M7 env-prep + tracer gather + M7 core + tendency accum in MLX."""
+    """Run M7 env-prep + tracer gather + M7 core + tendency accum in MLX.
+
+    The tables and per-column constants arrive already uploaded; the Kazil
+    tables and the cutoff-rigidity inputs are only used for ``nuc_scheme == 2``.
+    """
     n_tr_all, nlev, ncols = (int(d) for d in state_tr_mx.shape)
     ncell = nlev * ncols
     grav_f, cpd_f, vtmpc2_f, rd_over_rv_f, vtmpc1_f = thermo_consts
 
-    coriolis_mx = _get_1d_static_mx("coriolis", coriolis_in, ncols)
-    orog_mx = (
-        _get_1d_static_mx("orog", orog_in, ncols) if orog_in is not None else None
-    )
-    forest_mx = (
-        _get_1d_static_mx("forest", forest_in, ncols)
-        if forest_in is not None
-        else None
-    )
     ustar_mx = (
         mx.array(np.array(ustar_in, copy=False).reshape(ncols).astype(np.float32, copy=False))
         if ustar_in is not None
@@ -1701,30 +1560,6 @@ def run_m7_step_fused_mlx(
         cpd_f=cpd_f,
         vtmpc2_f=vtmpc2_f,
     )
-
-    if nuc_scheme == 2:
-        assert gcr_table_in is not None
-        if solar_host is not None:
-            year_f = float(solar_host[0])
-            doy_f = float(solar_host[1])
-            tyear_f = float(solar_host[2])
-        else:
-            assert solar_in is not None
-            year_f = float(np.asarray(solar_in.calendar_year))
-            doy_f = float(np.asarray(solar_in.day_of_year))
-            tyear_f = float(np.asarray(solar_in.tyear))
-        psolact_f = math.cos(2.0 * math.pi * (1991.0 - (year_f + tyear_f)) / 11.0)
-        vcr_np, gcr_tab_mx = _get_gcr_table_mx(gcr_table_in)
-        gcr_ivcr0_mx, gcr_zv_mx = _get_gcr_horiz_mx(
-            lat_in, lon_in, year_f, doy_f, vcr_np, ncols
-        )
-    else:
-        psolact_f = 0.0
-        gcr_tab_mx = gcr_ivcr0_mx = gcr_zv_mx = None
-
-    kappa_mx = _get_kappa_mx(kappa_growth_flat)
-    kl_axes_mx, kl_pfr_mx, kl_lens = _get_kazil_mx(kazil_axes, kazil_flat)
-    spec_mx = _get_spec_props_mx(spec_props_np)
 
     c_on = 1 if coag_on else 0
     d_on = 1 if cond_on else 0
@@ -1803,104 +1638,3 @@ def run_m7_step_fused_mlx(
     return acc_out_mx, jam_mx
 
 
-def run_m7_step_mlx(
-    *,
-    tr_mx: Any,
-    env_in: jax.Array,
-    params_f: jax.Array,
-    spec_props_np: np.ndarray,
-    kappa_growth_flat: jax.Array,
-    kappa_dims: tuple[int, int, int, int],
-    kazil_axes: Any,
-    kazil_flat: Any,
-    coag_on: bool,
-    cond_on: bool,
-    nuc_scheme: int,
-    org_scheme: int,
-) -> tuple[Any, Any]:
-    """Run fused M7 step on an MLX tracer stack and return MLX ``(tend_mx, jam_mx)``."""
-    _, nlev, ncols = tr_mx.shape
-    ncell = nlev * ncols
-
-    kappa_mx = _get_kappa_mx(kappa_growth_flat)
-    kl_axes_mx, kl_pfr_mx, kl_lens = _get_kazil_mx(kazil_axes, kazil_flat)
-
-    c_on = 1 if coag_on else 0
-    d_on = 1 if cond_on else 0
-    meta_i = mx.array(
-        [
-            ncell,
-            *kappa_dims,
-            c_on,
-            d_on,
-            int(nuc_scheme),
-            int(org_scheme),
-            *kl_lens,
-            0,
-            0,
-        ],
-        dtype=mx.int32,
-    )
-    from jcm_metal.loop.staged import jax_to_mx
-
-    params_mx = jax_to_mx(params_f)
-    spec_mx = mx.array(spec_props_np)
-    env_mx = jax_to_mx(env_in)
-
-    kern = _get_m7_kernel(c_on, d_on, int(nuc_scheme), int(org_scheme))
-    gx = ((ncell + 63) // 64) * 64
-    tend_mx, jam_mx = kern(
-        inputs=[
-            meta_i,
-            params_mx,
-            spec_mx,
-            tr_mx,
-            env_mx,
-            kappa_mx,
-            kl_axes_mx,
-            kl_pfr_mx,
-        ],
-        grid=(gx, 1, 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(26, nlev, ncols), (6, 7, nlev, ncols)],
-        output_dtypes=[mx.float32, mx.float32],
-    )
-    return tend_mx, jam_mx
-
-
-def run_m7_step_metal(
-    *,
-    tr_in: jax.Array,
-    env_in: jax.Array,
-    params_f: jax.Array,
-    spec_props_np: np.ndarray,
-    kappa_growth_flat: jax.Array,
-    kappa_dims: tuple[int, int, int, int],
-    kazil_axes: Any,
-    kazil_flat: Any,
-    coag_on: bool,
-    cond_on: bool,
-    nuc_scheme: int,
-    org_scheme: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Run fused M7 step + JamAerosolState assembly on Metal."""
-    tr_mx = mx.array(np.array(tr_in, copy=False))
-    tend_mx, jam_mx = run_m7_step_mlx(
-        tr_mx=tr_mx,
-        env_in=env_in,
-        params_f=params_f,
-        spec_props_np=spec_props_np,
-        kappa_growth_flat=kappa_growth_flat,
-        kappa_dims=kappa_dims,
-        kazil_axes=kazil_axes,
-        kazil_flat=kazil_flat,
-        coag_on=coag_on,
-        cond_on=cond_on,
-        nuc_scheme=nuc_scheme,
-        org_scheme=org_scheme,
-    )
-    mx.eval(tend_mx, jam_mx)
-    return (
-        jax.device_put(np.array(tend_mx, copy=False)),
-        jax.device_put(np.array(jam_mx, copy=False)),
-    )

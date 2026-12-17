@@ -17,8 +17,7 @@ This module fuses:
      `bc_apply`) with optional fused global reference-mass reduction (`w_ref`),
      eliminating intermediate 4-D tensor allocations and `concatenate` copies.
 
-Used only for concrete (non-traced) evaluations on `mps`; `@jax.jit` and
-`jax.grad` callers use `_sl_fast.py`.
+The step that calls them is :mod:`jcm_metal.dycore.sl_fast`.
 """
 
 from __future__ import annotations
@@ -1202,69 +1201,6 @@ def _compute_global_scales_mlx(
     )
 
 
-def apply_global_mass_fixer_mlx(
-    combined_mx: Any,
-    glob_tar_mx: Any,
-    w_new_jax: jax.Array,
-    *,
-    n_dyn: int,
-    n_nolow: int,
-) -> Any:
-    """Scale conserved nodal tracers in MLX and return ``(n_nodal, nlev, nlon, nlat)``."""
-    b_tot, nlev, nlon, nlat = combined_mx.shape
-    ncell = nlev * nlon * nlat
-    n_nodal = b_tot - n_dyn
-    n_low = b_tot - n_nolow
-    if n_low <= 0 or glob_tar_mx is None:
-        return combined_mx[n_dyn:]
-
-    w_new_mx = _as_f32_mx(w_new_jax)
-    scales_mx = _compute_global_scales_mlx(
-        combined_mx,
-        glob_tar_mx,
-        w_new_mx,
-        ncell=ncell,
-        n_nolow=n_nolow,
-        n_low=n_low,
-    )
-    key = ("glob_scale_nodal_v1",)
-    scale_kern = _BC_KERNEL_CACHE.get(key)
-    if scale_kern is None:
-        src = """
-            uint cell = thread_position_in_grid.x;
-            uint ty = thread_position_in_threadgroup.y;
-            int NCELL = meta_i[0];
-            int N_DYN = meta_i[1];
-            int N_NOLOW = meta_i[2];
-            int N_NODAL = meta_i[3];
-            if (int(cell) >= NCELL) return;
-            for (int j = int(ty); j < N_NODAL; j += 8) {
-                int b = N_DYN + j;
-                float v = combined_in[b * NCELL + int(cell)];
-                if (b >= N_NOLOW) {
-                    v *= scales[b - N_NOLOW];
-                }
-                nodal_out[j * NCELL + int(cell)] = v;
-            }
-        """
-        scale_kern = metal_kernel(
-            name="sl_glob_scale_nodal_v1",
-            input_names=["meta_i", "combined_in", "scales"],
-            output_names=["nodal_out"],
-            source=src,
-        )
-        _BC_KERNEL_CACHE[key] = scale_kern
-
-    meta_s = mx.array([ncell, n_dyn, n_nolow, n_nodal], dtype=mx.int32)
-    gx = ((ncell + 31) // 32) * 32
-    (nodal_out_mx,) = scale_kern(
-        inputs=[meta_s, combined_mx, scales_mx],
-        grid=(gx, 8, 1),
-        threadgroup=(32, 8, 1),
-        output_shapes=[(n_nodal, nlev, nlon, nlat)],
-        output_dtypes=[mx.float32],
-    )
-    return nodal_out_mx
 
 
 def advance_x0_nodal_mlx(
@@ -1840,46 +1776,6 @@ def _run_cubic_from_mx(
     return out_high_mx, None, None
 
 
-def interp_3d_cubic_metal(
-    fields_jax: jax.Array,
-    dep_cart_jax: jax.Array,
-    dep_sigma_jax: jax.Array,
-    grid: spherical_harmonic.Grid,
-    sigma_nodes_np: np.ndarray,
-    *,
-    n_unlim: int,
-    n_nolow: int,
-    ref_temp_np: np.ndarray | None = None,
-    t_ref_channel: int = -1,
-    m_in_jax: jax.Array | None = None,
-    m_out_jax: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array | None]:
-    """Run fused Metal 3-D cubic + quasi-monotone + trilinear `q_low` gather."""
-    dep_cart_mx = _as_f32_mx(dep_cart_jax)
-    dep_sig_mx = _as_f32_mx(dep_sigma_jax)
-    fields_mx = _as_f32_mx(fields_jax)
-    high_mx, low_mx, _ = _run_cubic_from_mx(
-        fields_mx,
-        dep_cart_mx,
-        dep_sig_mx,
-        grid,
-        sigma_nodes_np,
-        n_unlim=n_unlim,
-        n_nolow=n_nolow,
-        ref_temp_np=ref_temp_np,
-        t_ref_channel=t_ref_channel,
-        m_in_jax=m_in_jax,
-        m_out_jax=m_out_jax,
-    )
-    mps_dev = runtime.device()
-    if low_mx is not None:
-        mx.eval(high_mx, low_mx)
-        return (
-            jax.device_put(np.array(high_mx, copy=False), mps_dev),
-            jax.device_put(np.array(low_mx, copy=False), mps_dev),
-        )
-    mx.eval(high_mx)
-    return jax.device_put(np.array(high_mx, copy=False), mps_dev), None
 
 
 def dep_and_interp_3d_metal(

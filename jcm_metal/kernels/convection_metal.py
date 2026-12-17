@@ -14,23 +14,17 @@ on native `(nlev, ncols)` layout:
   `(N_WS, nlev, ncols)` workspace (`stride = ncols`) so every thread uses
   zero `thread`-space stack arrays (`0` DRAM stack spills) and 100% stride-1
   coalesced memory transactions across SIMD groups.
-- Used only for concrete (non-traced) float32 forward execution on the `mps`
-  backend; `@jax.jit`, `jax.grad`, `vmap`, and float64 calls execute the pure
-  JAX `tiedtke_nordeng_convection` path unchanged.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 
 import jcm.constants as c
-from .types import ConvectionParameters
-
-from jcm_metal import runtime
+from jcm.physics.convection.tiedtke_nordeng.types import ConvectionParameters
 from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
@@ -1471,47 +1465,6 @@ def pack_params_f(dt: Any, params: ConvectionParameters) -> jnp.ndarray:
     )
 
 
-def run_tiedtke_convection_metal(
-    in_3d: Any,
-    paph_in: Any,
-    in_col: Any,
-    params_f: Any,
-    *,
-    use_updraft_cover: bool,
-    conservative_downdraft: bool,
-):
-    """Execute the fused Tiedtke-Nordeng column convection scheme on Metal."""
-    _, nlev, ncols = in_3d.shape
-    kern = _get_conv_kernel(
-        int(nlev),
-        1 if use_updraft_cover else 0,
-        1 if conservative_downdraft else 0,
-    )
-    in_3d_mx = _as_f32_mx(in_3d)
-    paph_mx = _as_f32_mx(paph_in)
-    in_col_mx = _as_f32_mx(in_col)
-    params_mx = _as_f32_mx(params_f)
-    ncols_mx = mx.array(np.array([ncols], dtype=np.int32))
-
-    tg = 64 if ncols >= 64 else 32
-    grid_x = ((ncols + tg - 1) // tg) * tg
-    out_3d_mx, out_2d_mx, out_i32_mx, _ws_mx = kern(
-        inputs=[in_3d_mx, paph_mx, in_col_mx, params_mx, ncols_mx],
-        grid=(grid_x, 1, 1),
-        threadgroup=(tg, 1, 1),
-        output_shapes=[(16, nlev, ncols), (9, ncols), (3, ncols), (22, nlev, ncols)],
-        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32],
-    )
-    # Only evaluate the 3 real output buffers (ws_out stays GPU-temporary!).
-    mx.eval(out_3d_mx, out_2d_mx, out_i32_mx)
-    mps_dev = runtime.device()
-    return (
-        jax.device_put(np.array(out_3d_mx, copy=False), mps_dev),
-        jax.device_put(np.array(out_2d_mx, copy=False), mps_dev),
-        jax.device_put(np.array(out_i32_mx, copy=False), mps_dev),
-    )
-
-
 def run_tiedtke_convection_mlx(
     in_3d: Any,
     paph_in: Any,
@@ -1546,24 +1499,6 @@ def run_tiedtke_convection_mlx(
     return out_3d_mx, out_2d_mx, out_i32_mx
 
 
-_CONV_FMASK_CACHE: dict[tuple[int, int], tuple[Any, Any]] = {}
-
-
-def _get_fmask_mx(fmask: Any, ncols: int):
-    key = (id(fmask), ncols)
-    cached = _CONV_FMASK_CACHE.get(key)
-    if cached is not None and cached[0] is fmask:
-        return cached[1]
-    arr_mx = mx.array(
-        np.array(fmask, copy=False).reshape(ncols).astype(np.float32, copy=False)
-    )
-    mx.eval(arr_mx)
-    if len(_CONV_FMASK_CACHE) >= 8:
-        _CONV_FMASK_CACHE.clear()
-    _CONV_FMASK_CACHE[key] = (fmask, arr_mx)
-    return arr_mx
-
-
 def _scalar_float(x: Any) -> float:
     if isinstance(x, (bool, int, float, np.number, np.bool_)):
         return float(x)
@@ -1576,13 +1511,12 @@ def _scalar_bool(x: Any) -> bool:
     return bool(np.asarray(x))
 
 
-_CONV_PARAMS_MX_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any]] = {}
+def parameter_refs(params: ConvectionParameters) -> tuple[Any, ...]:
+    """Return the parameter values and constants that :func:`pack_params_f_mlx` reads.
 
-
-def pack_params_f_mlx(dt_f: float, params: ConvectionParameters):
-    """Pack `dt`, `ConvectionParameters`, and `jcm.constants` directly into MLX."""
-    dt_val = float(dt_f)
-    raw_refs = (
+    Callers compare them by identity to know whether a packed vector is stale.
+    """
+    return (
         params.entrpen,
         params.entrscv,
         params.entrmid,
@@ -1609,10 +1543,11 @@ def pack_params_f_mlx(dt_f: float, params: ConvectionParameters):
         params.cu_lmfmid,
         c.physical_constants,
     )
-    key = (dt_val, *(id(v) for v in raw_refs))
-    cached = _CONV_PARAMS_MX_CACHE.get(key)
-    if cached is not None and all(a is b for a, b in zip(cached[0], raw_refs)):
-        return cached[1]
+
+
+def pack_params_f_mlx(dt_f: float, params: ConvectionParameters):
+    """Pack `dt`, `ConvectionParameters`, and `jcm.constants` directly into MLX."""
+    dt_val = float(dt_f)
     vals = [
         dt_val,
         _scalar_float(params.entrpen),
@@ -1653,9 +1588,6 @@ def pack_params_f_mlx(dt_f: float, params: ConvectionParameters):
     ]
     arr_mx = mx.array(vals, dtype=mx.float32)
     mx.eval(arr_mx)
-    if len(_CONV_PARAMS_MX_CACHE) >= 8:
-        _CONV_PARAMS_MX_CACHE.clear()
-    _CONV_PARAMS_MX_CACHE[key] = (raw_refs, arr_mx)
     return arr_mx
 
 
@@ -1671,11 +1603,10 @@ def run_tiedtke_convection_direct_mlx(
     omega_mx: Any,
     prev_sync_mx: Any,
     paph_mx: Any,
-    fmask: Any,
+    land_frac_mx: Any,
     moist_sup_mx: Any,
     thvsig_mx: Any,
-    dt_f: float,
-    params: ConvectionParameters,
+    params_mx: Any,
     qc_idx: int,
     qi_idx: int,
     q_sync_pos: int,
@@ -1691,9 +1622,7 @@ def run_tiedtke_convection_direct_mlx(
         1 if conservative_downdraft else 0,
         1,
     )
-    land_frac_mx = _get_fmask_mx(fmask, ncols)
     in_col_mx = mx.stack([land_frac_mx, moist_sup_mx, thvsig_mx], axis=0)
-    params_mx = pack_params_f_mlx(dt_f, params)
     meta_i = mx.array(
         [ncols, int(qc_idx), int(qi_idx), int(q_sync_pos), 1 if use_post else 0],
         dtype=mx.int32,

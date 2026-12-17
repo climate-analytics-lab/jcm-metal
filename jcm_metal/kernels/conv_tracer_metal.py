@@ -6,23 +6,41 @@ and compensating environmental subsidence into a single coalesced Metal kernel
 (`1` thread per `(tracer, column)`, contiguous along `column`) with zero 3-D
 `moveaxis` transposes and zero thread-local stack spills.
 
-Used only for concrete (non-traced) forward execution on `mps`; `@jax.jit`,
-`jax.grad`, and non-Metal backends use pure JAX in `tracer_transport.py`.
+The floors come from jcm's ``tracer_transport`` and ``tracer_diffusion`` modules.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-import jax
-import numpy as np
-from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
-
-from jcm_metal import runtime
+from jcm.physics.convection.tracer_transport import _COND_MIN, _MF_FLOOR
+from jcm.physics.vertical_diffusion.tracer_diffusion import _DM_FLOOR
 from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[Any, Any] = {}
 MAX_NLEV = 128
+
+# Floors as Metal float literals.
+_MF_FLOOR_C = f"{float(_MF_FLOOR)!r}f"
+_COND_MIN_C = f"{float(_COND_MIN)!r}f"
+_DM_FLOOR_C = f"{float(_DM_FLOOR)!r}f"
+
+
+def raw_conv_layout(raw_nch: int) -> dict[str, Any]:
+    """Return where a raw convection stack keeps each field it is read from.
+
+    Three stacks exist: the 4 or 7 channels the mirror packs from jcm's
+    convection diagnostics (mass flux up, entrainment up, mass flux down,
+    entrainment down, then precipitation efficiency, in-plume condensate and
+    evaporated fraction), and the 16 channels the Tiedtke kernel leaves on the
+    GPU (:data:`~jcm_metal.kernels.convection_metal`'s ``out_3d``), where the
+    condensate is the sum of two channels.
+    """
+    if raw_nch >= 16:
+        return dict(mfu=6, eu=8, mfd=7, ed=9, peff=14, evap=15,
+                    cond="(raw_conv[12u * ncell + c] + raw_conv[13u * ncell + c])")
+    return dict(mfu=0, eu=1, mfd=2, ed=3, peff=4, evap=6,
+                cond="raw_conv[5u * ncell + c]")
 
 
 
@@ -33,7 +51,7 @@ def _get_conv_tracer_kernel(nlev: int):
 
     src = f"""
         const int NLEV = {nlev};
-        const float MF_FLOOR = 1.0e-10f;
+        const float MF_FLOOR = {_MF_FLOOR_C};
 
         uint tid = thread_position_in_grid.x;
         uint tx = thread_position_in_threadgroup.x;
@@ -181,14 +199,17 @@ def build_conv_ledger_mlx(
 ) -> tuple[Any, Any, Any, Any]:
     """Build ``(ledger_mx, dm_mx, cloudy_mx, col_active_mx)`` per column in Metal."""
     _, nlev, ncols = raw_conv_mx.shape
-    key = ("ledger_v1", int(nlev), bool(has_csr))
+    raw_nch = int(raw_conv_mx.shape[0])
+    key = ("ledger_v2", int(nlev), bool(has_csr), raw_nch)
     kern = _KERNEL_CACHE.get(key)
     if kern is None:
+        layout = raw_conv_layout(raw_nch)
+        c_mfu, c_eu, c_mfd, c_ed = (layout[k] for k in ("mfu", "eu", "mfd", "ed"))
         src = f"""
             const int NLEV = {int(nlev)};
             const int HAS_CSR = {1 if has_csr else 0};
-            const float MF_FLOOR = 1.0e-10f;
-            const float COND_MIN = 1.0e-10f;
+            const float MF_FLOOR = {_MF_FLOOR_C};
+            const float COND_MIN = {_COND_MIN_C};
 
             uint col = thread_position_in_grid.x;
             uint ncols = uint(meta_i[0]);
@@ -203,20 +224,20 @@ def build_conv_ledger_mlx(
                 float dm_k = rho_in[c] * dz_in[c];
                 dm_out[c] = dm_k;
 
-                float mfu_k = (lev == 0) ? 0.0f : max(tscale * raw_conv[0u * ncell + c], 0.0f);
+                float mfu_k = (lev == 0) ? 0.0f : max(tscale * raw_conv[{c_mfu}u * ncell + c], 0.0f);
                 float mfu_bel = (lev + 1 < NLEV)
-                    ? max(tscale * raw_conv[0u * ncell + uint(lev + 1) * ncols + col], 0.0f)
+                    ? max(tscale * raw_conv[{c_mfu}u * ncell + uint(lev + 1) * ncols + col], 0.0f)
                     : 0.0f;
-                float ent_raw = max(tscale * raw_conv[1u * ncell + c], 0.0f);
+                float ent_raw = max(tscale * raw_conv[{c_eu}u * ncell + c], 0.0f);
                 float delta_u = mfu_k - mfu_bel;
                 float det_u = max(ent_raw - delta_u, 0.0f);
                 float ent_u = det_u + delta_u;
 
-                float md_in_k = max(-tscale * raw_conv[2u * ncell + c], 0.0f);
+                float md_in_k = max(-tscale * raw_conv[{c_mfd}u * ncell + c], 0.0f);
                 float md_out_k = (lev + 1 < NLEV)
-                    ? max(-tscale * raw_conv[2u * ncell + uint(lev + 1) * ncols + col], 0.0f)
+                    ? max(-tscale * raw_conv[{c_mfd}u * ncell + uint(lev + 1) * ncols + col], 0.0f)
                     : 0.0f;
-                float edn_raw = max(tscale * raw_conv[3u * ncell + c], 0.0f);
+                float edn_raw = max(tscale * raw_conv[{c_ed}u * ncell + c], 0.0f);
                 float delta_d = md_out_k - md_in_k;
                 float det_d = max(edn_raw - delta_d, 0.0f);
                 float ent_d = det_d + delta_d;
@@ -230,20 +251,20 @@ def build_conv_ledger_mlx(
 
             for (int lev = 0; lev < NLEV; ++lev) {{
                 uint c = uint(lev) * ncols + col;
-                float mfu_k = ((lev == 0) ? 0.0f : max(tscale * raw_conv[0u * ncell + c], 0.0f)) * c_scale;
+                float mfu_k = ((lev == 0) ? 0.0f : max(tscale * raw_conv[{c_mfu}u * ncell + c], 0.0f)) * c_scale;
                 float mfu_bel = ((lev + 1 < NLEV)
-                    ? max(tscale * raw_conv[0u * ncell + uint(lev + 1) * ncols + col], 0.0f)
+                    ? max(tscale * raw_conv[{c_mfu}u * ncell + uint(lev + 1) * ncols + col], 0.0f)
                     : 0.0f) * c_scale;
-                float ent_raw = max(tscale * raw_conv[1u * ncell + c], 0.0f) * c_scale;
+                float ent_raw = max(tscale * raw_conv[{c_eu}u * ncell + c], 0.0f) * c_scale;
                 float delta_u = mfu_k - mfu_bel;
                 float det_u = max(ent_raw - delta_u, 0.0f);
                 float ent_u = det_u + delta_u;
 
-                float md_in_k = max(-tscale * raw_conv[2u * ncell + c], 0.0f) * c_scale;
+                float md_in_k = max(-tscale * raw_conv[{c_mfd}u * ncell + c], 0.0f) * c_scale;
                 float md_out_k = ((lev + 1 < NLEV)
-                    ? max(-tscale * raw_conv[2u * ncell + uint(lev + 1) * ncols + col], 0.0f)
+                    ? max(-tscale * raw_conv[{c_mfd}u * ncell + uint(lev + 1) * ncols + col], 0.0f)
                     : 0.0f) * c_scale;
-                float edn_raw = max(tscale * raw_conv[3u * ncell + c], 0.0f) * c_scale;
+                float edn_raw = max(tscale * raw_conv[{c_ed}u * ncell + c], 0.0f) * c_scale;
                 float delta_d = md_out_k - md_in_k;
                 float det_d = max(edn_raw - delta_d, 0.0f);
                 float ent_d = det_d + delta_d;
@@ -258,10 +279,10 @@ def build_conv_ledger_mlx(
                 int cld = 0;
                 if (HAS_CSR != 0) {{
                     if (live_up) {{
-                        base_frac = clamp(raw_conv[4u * ncell + c], 0.0f, 1.0f);
-                        if (raw_conv[5u * ncell + c] > COND_MIN) cld = 1;
+                        base_frac = clamp(raw_conv[{layout['peff']}u * ncell + c], 0.0f, 1.0f);
+                        if ({layout['cond']} > COND_MIN) cld = 1;
                     }}
-                    evap_f = clamp(raw_conv[6u * ncell + c], 0.0f, 1.0f);
+                    evap_f = clamp(raw_conv[{layout['evap']}u * ncell + c], 0.0f, 1.0f);
                 }}
 
                 ledger_out[0u * ncell + c] = mfu_k;
@@ -279,7 +300,7 @@ def build_conv_ledger_mlx(
             col_active_out[col] = any_active;
         """
         kern = metal_kernel(
-            name=f"conv_ledger_l{int(nlev)}_c{int(has_csr)}",
+            name=f"conv_ledger_l{int(nlev)}_c{int(has_csr)}_r{raw_nch}",
             input_names=["meta_i", "params_f", "raw_conv", "rho_in", "dz_in"],
             output_names=["ledger_out", "dm_out", "cloudy_out", "col_active_out"],
             header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -330,47 +351,6 @@ def run_conv_tracer_from_mx(
     return dq_mx, scav_mx
 
 
-def run_conv_tracer_mlx(
-    q_mx: Any,
-    ledger: jax.Array,
-    dm: jax.Array,
-    cloudy_i32: jax.Array,
-    col_active_i32: jax.Array,
-    w_csr: jax.Array,
-    has_evap: bool,
-) -> tuple[Any, Any]:
-    """Run fused convective tracer transport on an MLX tracer stack ``q_mx``."""
-    ledger_mx = mx.array(np.array(ledger, copy=False))
-    dm_mx = mx.array(np.array(dm, copy=False))
-    cloudy_mx = mx.array(np.array(cloudy_i32, copy=False))
-    col_act_mx = mx.array(np.array(col_active_i32, copy=False))
-    w_mx = mx.array(np.array(w_csr, copy=False))
-    return run_conv_tracer_from_mx(
-        q_mx, ledger_mx, dm_mx, cloudy_mx, col_act_mx, w_mx, has_evap
-    )
-
-
-def run_conv_tracer_metal(
-    q: jax.Array,
-    ledger: jax.Array,
-    dm: jax.Array,
-    cloudy_i32: jax.Array,
-    col_active_i32: jax.Array,
-    w_csr: jax.Array,
-    has_evap: bool,
-) -> tuple[jax.Array, jax.Array]:
-    """Run fused convective tracer transport on Metal."""
-    q_mx = mx.array(np.asarray(q))
-    dq_mx, scav_mx = run_conv_tracer_mlx(
-        q_mx, ledger, dm, cloudy_i32, col_active_i32, w_csr, has_evap
-    )
-    mx.eval(dq_mx, scav_mx)
-    return (
-        jax.device_put(np.array(dq_mx, copy=False)),
-        jax.device_put(np.array(scav_mx, copy=False)),
-    )
-
-
 def _get_fused_vdiff_conv_kernels(
     nlev: int,
     n_tr_all: int,
@@ -381,23 +361,14 @@ def _get_fused_vdiff_conv_kernels(
     setup_key = ("vdiff_conv_setup_v3", nlev, has_csr, raw_nch)
     setup_kern = _KERNEL_CACHE.get(setup_key)
     if setup_kern is None:
-        if raw_nch >= 16:
-            c_mfu, c_eu, c_mfd, c_ed = 6, 8, 7, 9
-            c_peff, c_evap = 14, 15
-            cond_expr = "(raw_conv[12u * ncell + c] + raw_conv[13u * ncell + c])"
-        elif raw_nch >= 8:
-            c_mfu, c_eu, c_mfd, c_ed = 0, 1, 2, 3
-            c_peff, c_evap = 4, 7
-            cond_expr = "(raw_conv[5u * ncell + c] + raw_conv[6u * ncell + c])"
-        else:
-            c_mfu, c_eu, c_mfd, c_ed = 0, 1, 2, 3
-            c_peff, c_evap = 4, 6
-            cond_expr = "raw_conv[5u * ncell + c]"
+        layout = raw_conv_layout(raw_nch)
+        c_mfu, c_eu, c_mfd, c_ed = (layout[k] for k in ("mfu", "eu", "mfd", "ed"))
+        c_peff, c_evap, cond_expr = layout["peff"], layout["evap"], layout["cond"]
         setup_src = f"""
             const int NLEV = {int(nlev)};
             const int HAS_CSR = {1 if has_csr else 0};
-            const float MF_FLOOR = 1.0e-10f;
-            const float COND_MIN = 1.0e-10f;
+            const float MF_FLOOR = {_MF_FLOOR_C};
+            const float COND_MIN = {_COND_MIN_C};
 
             uint col = thread_position_in_grid.x;
             uint tx = thread_position_in_threadgroup.x;
@@ -432,7 +403,7 @@ def _get_fused_vdiff_conv_kernels(
                 }}
                 float dm_k = rho_curr * dz_curr;
                 sh_dm[lev * 64 + int(tx)] = dm_k;
-                float dm_safe = max(dm_k, 1.0e-3f);
+                float dm_safe = max(dm_k, {_DM_FLOOR_C});
                 float alpha = dt * g_up / dm_safe;
                 float gamma = dt * g_dn / dm_safe;
                 float a_k = -alpha;

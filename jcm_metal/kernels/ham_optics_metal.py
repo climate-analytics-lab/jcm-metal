@@ -1,4 +1,4 @@
-"""Coalesced Apple Silicon Metal kernel for HAM nearest-neighbour Mie-LUT optics.
+"""Fused Metal kernel for HAM nearest-neighbour Mie-LUT optics.
 
 Fuses per-mode dry/hygroscopic volume computation, per-band volume-mixed complex
 refractive index `(m_n, m_k)`, nearest-neighbour 3-D Mie table lookup
@@ -7,10 +7,8 @@ gating, mode summation, SSA/asymmetry clamping, lid pressure masking, and layer
 optical-depth capping across all SW and LW radiation bands (`1` thread per cell
 looping over bands in registers).
 
-Eliminates ~180 separate 3-D `Gather` dispatches and ~30 per-band `vmap` buffer
-allocations on `jax-mps`. Used only for concrete (non-traced) float32 forward
-execution on `mps` when `optics_diagnostics=False`; traced and diagnostic calls
-use `JamOpticsTerm._compute_fields` unchanged.
+It stands in for the per-band gathers and ``vmap`` buffers of
+``JamOpticsTerm._compute_fields`` when ``optics_diagnostics`` is off.
 """
 
 from __future__ import annotations
@@ -20,20 +18,14 @@ from typing import Any
 import jax
 import numpy as np
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
-_LUT_CACHE: dict[int, tuple[object, Any, Any, Any, Any, Any]] = {}
 
 
 
-def _get_lut_mx(ham_packed: Any, ham_tables: Any):
-    key = id(ham_packed)
-    cached = _LUT_CACHE.get(key)
-    if cached is not None and cached[0] is ham_packed:
-        return cached[1:]
-
+def upload_luts(ham_packed: Any, ham_tables: Any):
+    """Return ``(bounds, sw_fine, sw_coarse, lw_fine, lw_coarse)`` as MLX arrays."""
     sw_f = np.asarray(ham_packed["sw_fine"], dtype=np.float32).reshape(-1)
     sw_c = np.asarray(ham_packed["sw_coarse"], dtype=np.float32).reshape(-1)
     lw_f = np.asarray(ham_packed["lw_fine"], dtype=np.float32).reshape(-1)
@@ -70,7 +62,6 @@ def _get_lut_mx(ham_packed: Any, ham_tables: Any):
     lw_f_mx = mx.array(lw_f)
     lw_c_mx = mx.array(lw_c)
     mx.eval(bounds_mx, sw_f_mx, sw_c_mx, lw_f_mx, lw_c_mx)
-    _LUT_CACHE[key] = (ham_packed, bounds_mx, sw_f_mx, sw_c_mx, lw_f_mx, lw_c_mx)
     return bounds_mx, sw_f_mx, sw_c_mx, lw_f_mx, lw_c_mx
 
 
@@ -297,8 +288,7 @@ def run_ham_lut_optics_metal(
     number: jax.Array,
     env_in: jax.Array,
     has_pfull: bool,
-    ham_packed: Any,
-    ham_tables: Any,
+    luts: tuple[Any, ...],
     static_meta: dict[str, Any],
 ) -> tuple[jax.Array, jax.Array]:
     """Run fused SW+LW HAM Mie LUT optics on Metal."""
@@ -308,9 +298,7 @@ def run_ham_lut_optics_metal(
     n_lw = static_meta["n_lw"]
     n_mass_tr = static_meta["n_mass_tr"]
 
-    bounds_mx, sw_f_mx, sw_c_mx, lw_f_mx, lw_c_mx = _get_lut_mx(
-        ham_packed, ham_tables
-    )
+    bounds_mx, sw_f_mx, sw_c_mx, lw_f_mx, lw_c_mx = luts
     meta_i = mx.array(
         [ncell, 1 if has_pfull else 0, static_meta["n_sp_all"]],
         dtype=mx.int32,

@@ -1,4 +1,4 @@
-"""Coalesced Apple Silicon Metal kernel for ECHAM-HAM aerosol ice-nucleation setup.
+"""Fused Metal kernel for ECHAM-HAM aerosol ice-nucleation setup.
 
 Computes the eight ``HeterogeneousFreezingAerosol`` fields plus ``cirrus_aerosol_number``
 (``papnx``) directly on MLX-resident tracers, ``_jam_state`` (``r_wet``, ``number``),
@@ -18,10 +18,8 @@ from jcm.physics.aerosol.jam.population import ModalAerosolSpec
 from jcm.physics.aerosol.jam.tracer_layout import mass_name, number_name
 from jcm.physics.clouds.lohmann_2m.types import HeterogeneousFreezingAerosol
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
-_KERNEL_CACHE: dict[tuple, Any] = {}
 _UNPACK_CACHE: dict[bool, Any] = {}
 _HEADER = "#include <metal_stdlib>\nusing namespace metal;\n"
 
@@ -192,19 +190,14 @@ def run_ice_nucleation_mlx(
     dt_f: float,
     num_scale_f: float,
     mps_dev: Any,
+    kernel_cache: dict[str, Any],
     skip_jax_unpack: bool = False,
 ) -> tuple[Any, HeterogeneousFreezingAerosol | None, jax.Array | None]:
     """Run ``IceNucleation`` in MLX and return ``(out_ice_mx, freezing_aerosol, papnx)``."""
     _, nlev, ncols = state_tr_mx.shape
     ncell = nlev * ncols
-    tr_sig = tuple(sorted(tr_idx_map.items()))
-    # Each entry holds the spec it was built from: a freed spec's id can be
-    # reused by another population, whose kernel source differs.
-    key = (id(spec), classes, tr_sig)
-    cached = _KERNEL_CACHE.get(key)
-    if cached is not None and cached[0] is not spec:
-        cached = None
-    if cached is None:
+    cached = kernel_cache.get("kernel")
+    if cached is None or cached[0] != tr_idx_map:
         src, n_out = _build_kernel_source(spec, classes, tr_idx_map)
         kern = metal_kernel(
             name=f"jam_ice_nuc_m{len(spec.modes)}_o{n_out}",
@@ -222,8 +215,8 @@ def run_ice_nucleation_mlx(
             header=_HEADER,
             source=src,
         )
-        cached = (spec, kern, n_out)
-        _KERNEL_CACHE[key] = cached
+        cached = (dict(tr_idx_map), kern, n_out)
+        kernel_cache["kernel"] = cached
     _, kern, n_out = cached
 
     meta_i = mx.array([ncell], dtype=mx.int32)

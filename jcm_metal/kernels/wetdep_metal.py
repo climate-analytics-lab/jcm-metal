@@ -1,4 +1,4 @@
-"""Coalesced Apple Silicon Metal kernels for wet-deposition rates & re-evaporation.
+"""Fused Metal kernels for wet-deposition rates and re-evaporation.
 
 Fuses:
 1. Per-`(mode, moment)` scavenging rate evaluation (`bcscavcoef` Slinn growth
@@ -11,8 +11,7 @@ Fuses:
    thread per `(tracer, column)`, contiguous along `column`) with zero 3-D
    `moveaxis` transposes and zero intermediate host transfers.
 
-Used only for concrete (non-traced) forward execution on `mps`; `@jax.jit`,
-`jax.grad`, and non-Metal backends use pure JAX in `wetdep_term.py`.
+The mirror (:mod:`jcm_metal.kernels.wetdep`) is the only caller.
 """
 
 from __future__ import annotations
@@ -32,9 +31,6 @@ from jcm.physics.aerosol.jam.wetdep.incloud_impaction_tables import (
     SCAVDROPN,
     SCAVICEPLATE,
 )
-from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
-
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
 # The re-evaporation flux floor [kg/m²/s] below which a level re-injects

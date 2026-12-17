@@ -1,4 +1,4 @@
-"""Coalesced Apple Silicon Metal kernel for HAM-ARG aerosol activation.
+"""Fused Metal kernel for HAM-ARG aerosol activation.
 
 Fuses `ham_updraft`, `ham_updraft_mean`, and `ham_arg_fractions` across all
 updraft velocity PDF bins (`jw = 0 .. n_w - 1`) in GPU registers (`1` thread per
@@ -6,8 +6,7 @@ grid cell), avoiding `O(n_w * n_cells)` intermediate global memory allocations
 (`~70 MB` per tensor at T63L47 with 20 PDF bins) and evaluating only the taken
 Cody rational-Chebyshev branch in `_m7_cumulative_normal`.
 
-Used only for concrete (non-traced) forward execution on `mps`; `@jax.jit`,
-`jax.grad`, and non-Metal backends use pure JAX in `ham_activation.py`.
+The mirror (:mod:`jcm_metal.kernels.ham_activation`) is the only caller.
 """
 
 from __future__ import annotations
@@ -16,9 +15,7 @@ from typing import Any
 
 import jax
 import numpy as np
-from jcm.utils import has_tracer  # noqa: F401  (callers use <module>.has_tracer)
 
-from jcm_metal import runtime
 from jcm_metal.runtime import metal_kernel, mx
 
 _KERNEL_CACHE: dict[int, Any] = {}
@@ -354,89 +351,6 @@ def _get_ham_arg_kernel(n_act: int, n_modes: int, active_indices: tuple[int, ...
     return kern
 
 
-def run_ham_arg_metal(
-    *,
-    cell_stack: jax.Array,
-    mode_stack: jax.Array,
-    cell_shape: tuple[int, ...],
-    w_min: jax.Array | float,
-    fact_tke: jax.Array | float,
-    w_sigma_min: jax.Array | float,
-    w_scale: jax.Array | float,
-    aero_scale: jax.Array | float,
-    n_modes: int,
-    active_indices: tuple[int, ...],
-    sigma_g: tuple[float, ...],
-    cmedr2mmedr: tuple[float, ...],
-    n_pdf_bins: int | None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Execute HAM-ARG activation on Metal and return JAX arrays."""
-    n_cells = int(np.prod(cell_shape))
-    n_act = len(active_indices)
-
-    is_pdf = 0 if n_pdf_bins is None else 1
-    n_w = 1 if n_pdf_bins is None else int(n_pdf_bins)
-    meta_i = mx.array([n_cells, is_pdf, n_w], dtype=mx.int32)
-    params_f = mx.array(
-        [
-            float(w_min),
-            float(fact_tke),
-            float(w_sigma_min),
-            float(w_scale),
-            float(aero_scale),
-        ],
-        dtype=mx.float32,
-    )
-    m_consts = []
-    for idx in active_indices:
-        lns = float(np.log(sigma_g[idx]))
-        m_consts.extend(
-            [
-                lns,
-                float(0.5 * np.exp(2.5 * lns * lns)),
-                float(1.0 + 0.25 * lns),
-                float(cmedr2mmedr[idx]),
-            ]
-        )
-    mode_consts_mx = mx.array(m_consts, dtype=mx.float32)
-
-    cell_in_mx = (
-        cell_stack
-        if isinstance(cell_stack, mx.array)
-        else mx.array(np.asarray(cell_stack))
-    )
-    mode_in_mx = (
-        mode_stack
-        if isinstance(mode_stack, mx.array)
-        else mx.array(np.asarray(mode_stack))
-    )
-
-    kern = _get_ham_arg_kernel(n_act, n_modes, active_indices)
-    gx = ((n_cells + 255) // 256) * 256
-    cell_out_mx, frac_out_mx = kern(
-        inputs=[meta_i, params_f, mode_consts_mx, cell_in_mx, mode_in_mx],
-        grid=(gx, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(3, n_cells), (2, n_modes, n_cells)],
-        output_dtypes=[mx.float32, mx.float32],
-    )
-    mx.eval(cell_out_mx, frac_out_mx)
-
-    cell_out_j = jax.device_put(np.array(cell_out_mx, copy=False)).reshape(
-        (3,) + cell_shape
-    )
-    frac_out_j = jax.device_put(np.array(frac_out_mx, copy=False)).reshape(
-        (2, n_modes) + cell_shape
-    )
-    return (
-        cell_out_j[0],
-        cell_out_j[1],
-        cell_out_j[2],
-        frac_out_j[0],
-        frac_out_j[1],
-    )
-
-
 _KOEHLER_KERN_CACHE: dict[tuple, Any] = {}
 
 
@@ -537,9 +451,6 @@ def build_koehler_mode_stack_mlx(
     return mode_out_mx
 
 
-_ACT_PARAM_CACHE: dict[tuple[Any, ...], tuple[tuple[Any, ...], Any, Any, float, Any, Any]] = {}
-
-
 def _scalar_f(x: Any) -> float:
     if isinstance(x, (bool, int, float, np.number, np.bool_)):
         return float(x)
@@ -562,6 +473,7 @@ def run_ham_arg_mlx(
     cmedr2mmedr: tuple[float, ...],
     n_pdf_bins: int | None,
     mps_dev: Any,
+    param_cache: dict[str, Any],
     need_jax_frac: bool = True,
     mlx_out3d_accum: dict[str, Any] | None = None,
     defer_jax_cell: bool = False,
@@ -574,14 +486,7 @@ def run_ham_arg_mlx(
     n_w = 1 if n_pdf_bins is None else int(n_pdf_bins)
     meta_i = mx.array([n_cells, is_pdf, n_w], dtype=mx.int32)
     refs = (w_min, fact_tke, w_sigma_min, w_scale, aero_scale)
-    pkey = (
-        n_modes,
-        active_indices,
-        sigma_g,
-        cmedr2mmedr,
-        *(id(v) for v in refs),
-    )
-    pcached = _ACT_PARAM_CACHE.get(pkey)
+    pcached = param_cache.get("params")
     if pcached is not None and all(a is b for a, b in zip(pcached[0], refs)):
         params_f, mode_consts_mx, scale_f, scale_j, z_frac = pcached[1:]
     else:
@@ -613,9 +518,7 @@ def run_ham_arg_mlx(
         z_frac = jax.device_put(
             np.zeros((n_modes, 1, 1), dtype=np.float32), mps_dev
         )
-        if len(_ACT_PARAM_CACHE) >= 8:
-            _ACT_PARAM_CACHE.clear()
-        _ACT_PARAM_CACHE[pkey] = (
+        param_cache["params"] = (
             refs,
             params_f,
             mode_consts_mx,

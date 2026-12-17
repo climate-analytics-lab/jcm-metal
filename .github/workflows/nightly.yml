@@ -27,7 +27,10 @@ jobs:
           python-version: "3.11"
       - id: jcm
         run: |
-          sha=$(git ls-remote https://github.com/climate-analytics-lab/jax-gcm refs/heads/dev | cut -f1)
+          # The branch that adds jcm.run_backends, until dev has it.
+          branch=dev
+          gh api "repos/climate-analytics-lab/jax-gcm/contents/jcm/run_backends.py?ref=dev" > /dev/null || branch=feat/run-backends
+          sha=$(git ls-remote https://github.com/climate-analytics-lab/jax-gcm "refs/heads/$branch" | cut -f1)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@$sha"
           pip install -e ".[test]"

@@ -1,34 +1,42 @@
-"""Vectorized, zero-WhileLoop semi-Lagrangian departure, interpolation, and mass fixers.
+"""The semi-Lagrangian dycore step on Apple Metal, for the run loop.
 
-Used on Apple Silicon Metal (`mps`) where `jnp.searchsorted` lowers to a
-host-synchronized `WhileLoopPrimitive` and Dinosaur's per-tracer `@jax.jit`
-`interpolate_3d` calls recompute identical 3-D stencils and materialize
-hundreds of megabytes of 6-D `(nlev, nlon, nlat, 4, 4, 4)` gather tensors.
+:func:`step_bundle` returns the functions that advance a jcm
+:class:`~jcm.dycore.dinosaur.dycore.DinosaurDycore` by one step with the nodal
+tracers resident in MLX memory (:mod:`jcm_metal.dycore.sl_metal`). The step is
+dinosaur's Crank-Nicolson RK2 semi-Lagrangian step, split into the JAX stages
+below and the Metal kernels between them. What differs from dinosaur is how the
+work is arranged, not what is computed:
 
-Key invariants preserved to float32 precision (and bit-identical on stencils):
-1. Static power-of-2 binary search `_searchsorted_right_static` reproduces
-   `jnp.searchsorted(..., side='right')` with zero `WhileLoopPrimitive`s.
-2. Horizontal and vertical Lagrange stencils are computed once per RK2 stage
-   and shared across `(u, v, T')` and all nodal tracers.
-3. The Bermejo-Conde low-order trilinear interpolant `q_low` reuses the exact
-   `2 x 2 x 2` inner bracketing-cell corners already gathered for the cubic
-   interpolant and quasi-monotone limiter, requiring zero extra gathers.
-4. In Crank-Nicolson RK2 Stage 1 (`x_star`), only tracers coupled to
-   `nodal_velocities` or `nonadvective_terms` (`humidity_key` and `cloud_keys`)
-   are transported; uncoupled passive tracers on `x_star` are unread before
-   Stage 2 recomputes all tracers from `x0`.
+1. The departure-point solves use a static binary search
+   (:func:`_searchsorted_right_static`) in place of ``jnp.searchsorted``, which
+   lowers to a host-synchronised ``while`` loop on ``mps``, and the 2-D
+   surface-pressure departure points are solved on their own
+   (:func:`_departure_2d_fast`).
+2. The horizontal Lagrange stencil is computed once per stage and shared by
+   the winds, temperature and every nodal tracer, which the Metal kernels
+   interpolate in one pass.
+3. In stage 1 only the tracers that ``nodal_velocities`` or
+   ``nonadvective_terms`` read (humidity and the cloud condensates) are
+   transported: the other tracers are recomputed from ``x0`` in stage 2.
+4. With a hybrid-coordinate primitive-equation core the nonadvective terms and
+   velocities are formed from one batched spectral transform
+   (``_fast_nonadv_and_vel``).
+
+The functions depend on the dycore only through the attributes read in
+:func:`_build`; :func:`step_bundle` rebuilds them when any of those changes.
 """
 
 from __future__ import annotations
 
 from functools import partial
+import weakref
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from dinosaur import primitive_equations, semi_lagrangian, spherical_harmonic
+
 from jcm_metal.dycore import sl_metal as _sl_metal
-from jcm.filters import stable_quotient
-from jcm.utils import has_tracer
 
 
 def _searchsorted_right_static(
@@ -95,74 +103,8 @@ def _horizontal_stencil_fast(
     return stencil, lin_lon_w, lin_lat_w
 
 
-def _vertical_stencil_fast(
-    sigma: jnp.ndarray,
-    sigma_nodes_np: np.ndarray,
-    vertical_order: str,
-):
-    """Compute vertical Lagrange stencil without `jnp.searchsorted`."""
-    sigma_nodes_np = np.asarray(sigma_nodes_np)
-    num_levels = sigma_nodes_np.shape[0]
-    sigma_nodes = jnp.asarray(sigma_nodes_np, dtype=sigma.dtype)
-    sigma = jnp.clip(jnp.asarray(sigma), sigma_nodes[0], sigma_nodes[-1])
-    level_cell = _searchsorted_right_static(sigma_nodes_np, sigma) - 1
-    level_cell = jnp.clip(level_cell, 0, num_levels - 2)
-    below = sigma_nodes[level_cell]
-    above = sigma_nodes[level_cell + 1]
-    fraction = (sigma - below) / (above - below)
-    if vertical_order == "linear":
-        level_weights = jnp.stack([1.0 - fraction, fraction], axis=-1)
-        level_index = level_cell[..., jnp.newaxis] + np.arange(2, dtype=np.int32)
-        bracket_offset = jnp.zeros_like(level_cell)
-        return level_index, level_weights, bracket_offset, fraction
-    start = jnp.clip(level_cell - 1, 0, num_levels - 4)
-    level_index = start[..., jnp.newaxis] + np.arange(4, dtype=np.int32)
-    cubic_weights = semi_lagrangian._lagrange_weights(
-        sigma, sigma_nodes[level_index]
-    )
-    bracket_offset = level_cell - start
-    linear_weights = (1.0 - fraction)[..., jnp.newaxis] * jax.nn.one_hot(
-        bracket_offset, 4, dtype=cubic_weights.dtype
-    ) + fraction[..., jnp.newaxis] * jax.nn.one_hot(
-        bracket_offset + 1, 4, dtype=cubic_weights.dtype
-    )
-    boundary_cell = (level_cell == 0) | (level_cell == num_levels - 2)
-    level_weights = jnp.where(
-        boundary_cell[..., jnp.newaxis], linear_weights, cubic_weights
-    )
-    return level_index, level_weights, bracket_offset, fraction
 
 
-def _trilinear_pack(
-    fields_b: jnp.ndarray,
-    grid: spherical_harmonic.Grid,
-    h_stencil: semi_lagrangian._HorizontalStencil,
-    lev_idx: jnp.ndarray,
-    lev_w: jnp.ndarray,
-) -> jnp.ndarray:
-    """Evaluate 3-D trilinear interpolation on `(B, nlev_src, nlon, nlat)`."""
-    ext = semi_lagrangian._extend_with_pole_halo(fields_b, grid)
-    nlat_ext = ext.shape[-1]
-    nlon = grid.longitude_nodes
-    b_dim = fields_b.shape[0]
-    flat_src = jnp.moveaxis(ext, 0, -1).reshape(-1, b_dim)
-    stride_z = nlon * nlat_ext
-
-    acc = jnp.zeros(lev_idx.shape[:-1] + (b_dim,), dtype=fields_b.dtype)
-    for kz in range(2):
-        base_z = lev_idx[..., kz] * stride_z
-        wz = lev_w[..., kz : kz + 1]
-        hz = jnp.zeros_like(acc)
-        for kx in range(2):
-            base_zx = base_z + h_stencil.lon_index[..., kx] * nlat_ext
-            wx = h_stencil.lon_weights[..., kx : kx + 1]
-            v0 = flat_src[base_zx + h_stencil.lat_index[..., 0]]
-            v1 = flat_src[base_zx + h_stencil.lat_index[..., 1]]
-            wy0 = h_stencil.lat_weights[..., 0:1]
-            wy1 = h_stencil.lat_weights[..., 1:2]
-            hz = hz + wx * (wy0 * v0 + wy1 * v1)
-        acc = acc + wz * hz
-    return jnp.moveaxis(acc, -1, 0)
 
 
 def _bilinear_pack_2d(
@@ -200,80 +142,6 @@ def _bilinear_pack_2d(
     return jnp.moveaxis(acc, -1, 0)
 
 
-def fast_departure_points(
-    equation,
-    velocities,
-    dt: float,
-    initial_guess,
-    vertical_nodes: semi_lagrangian.VerticalNodes,
-) -> primitive_equations.PrimitiveDeparturePoints:
-    """Compute 3-D and 2-D departure points without inner `@jax.jit` or `WhileOp`s."""
-    coords = equation.coords
-    grid = coords.horizontal
-    iterations = equation.departure_iterations
-    centers = np.asarray(vertical_nodes.centers)
-    boundaries = np.asarray(vertical_nodes.boundaries)
-
-    u = jnp.asarray(velocities.u)
-    v = jnp.asarray(velocities.v)
-    sigma_dot = jnp.asarray(velocities.sigma_dot)
-    lon_mesh, sin_lat_mesh = grid.nodal_mesh
-    arrival_3d = semi_lagrangian.lon_lat_to_cartesian(
-        jnp.broadcast_to(lon_mesh, u.shape),
-        jnp.broadcast_to(sin_lat_mesh, u.shape),
-    )
-    sigma_arrival = jnp.broadcast_to(
-        jnp.asarray(centers, dtype=u.dtype)[:, jnp.newaxis, jnp.newaxis], u.shape
-    )
-    wind_3d = semi_lagrangian.cartesian_wind(u, v, lon_mesh, sin_lat_mesh)
-    angular_dt = dt / grid.radius
-
-    if initial_guess is None:
-        dep_cart = arrival_3d
-        dep_sigma = sigma_arrival
-    else:
-        dep_cart = initial_guess.full.cartesian
-        dep_sigma = initial_guess.full.sigma
-
-    for _ in range(iterations):
-        midpoint = semi_lagrangian._normalize(0.5 * (arrival_3d + dep_cart))
-        sigma_mid = 0.5 * (sigma_arrival + dep_sigma)
-        lon_mid, sin_lat_mid = semi_lagrangian.cartesian_to_lon_sin_lat(midpoint)
-        h_st, _, _ = _horizontal_stencil_fast(grid, lon_mid, sin_lat_mid, "linear")
-        lev_c, lw_c, _, _ = _vertical_stencil_fast(sigma_mid, centers, "linear")
-        lev_b, lw_b, _, _ = _vertical_stencil_fast(sigma_mid, boundaries, "linear")
-        wind_mid = _trilinear_pack(wind_3d, grid, h_st, lev_c, lw_c)
-        sdot_mid = _trilinear_pack(
-            sigma_dot[jnp.newaxis], grid, h_st, lev_b, lw_b
-        )[0]
-        dep_cart = semi_lagrangian._normalize(arrival_3d - angular_dt * wind_mid)
-        dep_sigma = jnp.clip(
-            sigma_arrival - dt * sdot_mid,
-            float(centers[0]),
-            float(centers[-1]),
-        )
-
-    u_mean = jnp.asarray(velocities.u_mean)
-    v_mean = jnp.asarray(velocities.v_mean)
-    arrival_2d = semi_lagrangian.lon_lat_to_cartesian(
-        jnp.broadcast_to(lon_mesh, u_mean.shape),
-        jnp.broadcast_to(sin_lat_mesh, u_mean.shape),
-    )
-    wind_2d = semi_lagrangian.cartesian_wind(u_mean, v_mean, lon_mesh, sin_lat_mesh)
-    dep_2d = (
-        arrival_2d if initial_guess is None else initial_guess.horizontal.cartesian
-    )
-    for _ in range(iterations):
-        mid_2d = semi_lagrangian._normalize(0.5 * (arrival_2d + dep_2d))
-        lon_2d, slat_2d = semi_lagrangian.cartesian_to_lon_sin_lat(mid_2d)
-        h_st2, _, _ = _horizontal_stencil_fast(grid, lon_2d, slat_2d, "linear")
-        w_mid2 = _bilinear_pack_2d(wind_2d, grid, h_st2)
-        dep_2d = semi_lagrangian._normalize(arrival_2d - angular_dt * w_mid2)
-
-    return primitive_equations.PrimitiveDeparturePoints(
-        full=semi_lagrangian.DeparturePoints(cartesian=dep_cart, sigma=dep_sigma),
-        horizontal=semi_lagrangian.DeparturePoints(cartesian=dep_2d, sigma=None),
-    )
 
 
 def _interp_2d_single(
@@ -296,563 +164,14 @@ def _interp_2d_single(
     return res[jnp.newaxis] if has_lead else res
 
 
-def _interp_3d_pack(
-    fields_b: jnp.ndarray,
-    grid: spherical_harmonic.Grid,
-    h_st: semi_lagrangian._HorizontalStencil,
-    lin_lon_w: jnp.ndarray | None,
-    lin_lat_w: jnp.ndarray | None,
-    lev_idx: jnp.ndarray,
-    lev_w: jnp.ndarray,
-    bracket_offset: jnp.ndarray,
-    fraction: jnp.ndarray,
-    *,
-    h_order: str,
-    v_order: str,
-    monotone: bool,
-    need_low: bool,
-    ref_last_channel: jnp.ndarray | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray | None]:
-    """Streamed 3-D interpolation of `(B, nlev, nlon, nlat)` sharing one stencil."""
-    ext = semi_lagrangian._extend_with_pole_halo(fields_b, grid)
-    nlat_ext = ext.shape[-1]
-    nlon = grid.longitude_nodes
-    b_dim = fields_b.shape[0]
-    flat_src = jnp.moveaxis(ext, 0, -1).reshape(-1, b_dim)
-    stride_z = nlon * nlat_ext
-
-    nx_s = 4 if h_order == "cubic" else 2
-    nz_s = 4 if v_order == "cubic" else 2
-    cell_start = 1 if h_order == "cubic" else 0
-
-    out_shape = lev_idx.shape[:-1] + (b_dim,)
-    acc_high = jnp.zeros(out_shape, dtype=fields_b.dtype)
-    acc_low = jnp.zeros(out_shape, dtype=fields_b.dtype) if need_low else None
-    c_min = jnp.full(out_shape, jnp.inf, dtype=fields_b.dtype) if monotone else None
-    c_max = jnp.full(out_shape, -jnp.inf, dtype=fields_b.dtype) if monotone else None
-
-    ref_vec = None
-    ref_dep = None
-    if monotone and ref_last_channel is not None:
-        ref_1d = jnp.asarray(ref_last_channel, dtype=fields_b.dtype)
-        ref_at_k = ref_1d[lev_idx]
-        ref_dep = (lev_w * ref_at_k).sum(axis=-1)
-        ref_mask = jnp.arange(b_dim) == (b_dim - 1)
-        ref_vec = (ref_at_k, ref_mask)
-
-    lat_w_exp = h_st.lat_weights[..., jnp.newaxis]
-    if need_low:
-        assert lin_lon_w is not None and lin_lat_w is not None
-        lin_lat_w0 = lin_lat_w[..., 0:1]
-        lin_lat_w1 = lin_lat_w[..., 1:2]
-
-    for kz in range(nz_s):
-        base_z = lev_idx[..., kz] * stride_z
-        wz = lev_w[..., kz : kz + 1]
-        hz_high = jnp.zeros_like(acc_high)
-        hz_low = jnp.zeros_like(acc_high) if need_low else None
-        kz_min = jnp.full_like(acc_high, jnp.inf) if monotone else None
-        kz_max = jnp.full_like(acc_high, -jnp.inf) if monotone else None
-
-        for kx in range(nx_s):
-            base_zx = base_z + h_st.lon_index[..., kx] * nlat_ext
-            idx_y = base_zx[..., jnp.newaxis] + h_st.lat_index
-            vals_y = flat_src[idx_y]  # (..., ny_s, B)
-            wx = h_st.lon_weights[..., kx : kx + 1]
-            hz_high = hz_high + wx * (vals_y * lat_w_exp).sum(axis=-2)
-
-            if (monotone or need_low) and (cell_start <= kx < cell_start + 2):
-                v_c0 = vals_y[..., cell_start, :]
-                v_c1 = vals_y[..., cell_start + 1, :]
-                if monotone:
-                    cur_min = jnp.minimum(v_c0, v_c1)
-                    cur_max = jnp.maximum(v_c0, v_c1)
-                    if ref_vec is not None:
-                        r_kz = ref_vec[0][..., kz : kz + 1]
-                        add_r = jnp.where(ref_vec[1], r_kz, 0.0)
-                        cur_min = cur_min + add_r
-                        cur_max = cur_max + add_r
-                    kz_min = jnp.minimum(kz_min, cur_min)
-                    kz_max = jnp.maximum(kz_max, cur_max)
-                if need_low:
-                    lx_idx = kx - cell_start
-                    lwx = lin_lon_w[..., lx_idx : lx_idx + 1]
-                    hz_low = hz_low + lwx * (lin_lat_w0 * v_c0 + lin_lat_w1 * v_c1)
-
-        acc_high = acc_high + wz * hz_high
-        if monotone:
-            in_bkt = (bracket_offset == kz) | ((bracket_offset + 1) == kz)
-            in_bkt_e = in_bkt[..., jnp.newaxis]
-            c_min = jnp.where(in_bkt_e, jnp.minimum(c_min, kz_min), c_min)
-            c_max = jnp.where(in_bkt_e, jnp.maximum(c_max, kz_max), c_max)
-        if need_low:
-            w_lz = jnp.where(
-                bracket_offset == kz,
-                1.0 - fraction,
-                jnp.where((bracket_offset + 1) == kz, fraction, 0.0),
-            )[..., jnp.newaxis]
-            acc_low = acc_low + w_lz * hz_low
-
-    if monotone:
-        if ref_dep is not None:
-            add_dep = jnp.where(ref_vec[1], ref_dep[..., jnp.newaxis], 0.0)
-            acc_high = jnp.clip(acc_high + add_dep, c_min, c_max) - add_dep
-        else:
-            acc_high = jnp.clip(acc_high, c_min, c_max)
-
-    high_out = jnp.moveaxis(acc_high, -1, 0)
-    low_out = jnp.moveaxis(acc_low, -1, 0) if need_low else None
-    return high_out, low_out
 
 
-def bermejo_conde_correction_batch(
-    q_high: jnp.ndarray,
-    q_low: jnp.ndarray,
-    target_mass: jnp.ndarray,
-    cell_mass: jnp.ndarray,
-) -> jnp.ndarray:
-    """``tracer_mass_fixer.bermejo_conde_correction`` for K tracers at once.
-
-    Row ``k`` of ``q_high``/``q_low`` (``(K, nlev, nlon, nlat)``) is corrected
-    towards ``target_mass[k]`` exactly as the per-tracer reference does, with
-    its weight exponent and capacity floor.
-    """
-    # Imported here: tracer_mass_fixer imports this module at load time.
-    from jcm.dycore.dinosaur.tracer_mass_fixer import BC_BETA, _TINY_WEIGHT
-
-    beta, tiny_weight = BC_BETA, _TINY_WEIGHT
-    cm = cell_mass[jnp.newaxis]
-    excess = jnp.sum(q_high * cm, axis=(1, 2, 3)) - target_mass
-    sign = jnp.where(excess >= 0.0, 1.0, -1.0)
-    sign_4d = sign[:, None, None, None]
-    gap = jnp.maximum(sign_4d * (q_high - q_low), 0.0)
-    w = gap if beta == 1.0 else gap ** beta
-    capacity = jnp.sum(w * cm, axis=(1, 2, 3))
-    ok = capacity > tiny_weight
-    lam = jnp.where(
-        ok,
-        stable_quotient(excess * sign, jnp.where(ok, capacity, 1.0)),
-        0.0,
-    )
-    lam = jnp.clip(lam, 0.0, 1.0)[:, None, None, None]
-    correction = jnp.minimum(lam * w, gap)
-    return q_high - sign_4d * correction
 
 
-_TRACER_PACK_SIZE = 11
 
 
-def fast_semi_lagrangian_transport(
-    equation,
-    state,
-    departure,
-    *,
-    active_nodal_tracers: frozenset[str] | None = None,
-):
-    """Shared-stencil semi-Lagrangian transport + fused Bermejo-Conde fixer."""
-    from jcm.dycore.dinosaur.tracer_mass_fixer import cell_air_mass
-
-    grid = equation.coords.horizontal
-    dep, v_nodes = equation._tracer_interpolation_geometry(departure)
-    centers_np = np.asarray(v_nodes.centers)
-
-    h_order = equation.interpolation_order
-    v_order = equation.vertical_interpolation_order
-    do_local_fixer = bool(getattr(equation, "local_mass_fixer", False))
-    fixed_names_cfg = getattr(equation, "mass_fixed_tracers", None)
-    fixed_set = (
-        set(equation.nodal_tracers)
-        if fixed_names_cfg is None
-        else set(fixed_names_cfg)
-    )
-
-    nodal_all = [n for n in equation.nodal_tracers if n in state.tracers]
-    if active_nodal_tracers is not None:
-        nodal_active = [n for n in nodal_all if n in active_nodal_tracers]
-        nodal_passthrough = {
-            n: state.tracers[n] for n in nodal_all if n not in active_nodal_tracers
-        }
-    else:
-        nodal_active = nodal_all
-        nodal_passthrough = {}
-
-    conserved_active = (
-        [n for n in nodal_active if n in fixed_set] if do_local_fixer else []
-    )
-    conserved_set = set(conserved_active)
-    unconserved_active = [n for n in nodal_active if n not in conserved_set]
-
-    modal_names = [
-        n for n in state.tracers if n not in equation.nodal_tracers
-    ]
-    use_metal_cubic = (
-        _sl_metal.is_available()
-        and h_order == "cubic"
-        and v_order == "cubic"
-        and (bool(equation.monotone_tracers) or not (nodal_active or modal_names))
-        and not has_tracer(state, departure)
-    )
-    if use_metal_cubic:
-        u, v = spherical_harmonic.vor_div_to_uv_nodal(
-            grid, state.vorticity, state.divergence, clip=False
-        )
-        lon_mesh, sin_lat_mesh = grid.nodal_mesh
-        wind_cart = semi_lagrangian.cartesian_wind(u, v, lon_mesh, sin_lat_mesh)
-        t_var_nodal = grid.to_nodal(state.temperature_variation)
-        parts = [wind_cart, t_var_nodal[jnp.newaxis]]
-        if modal_names:
-            parts.append(
-                jnp.stack([grid.to_nodal(state.tracers[n]) for n in modal_names])
-            )
-        if unconserved_active:
-            parts.append(jnp.stack([state.tracers[n] for n in unconserved_active]))
-        q_in_all = (
-            jnp.stack([state.tracers[n] for n in conserved_active])
-            if conserved_active
-            else None
-        )
-        if q_in_all is not None:
-            parts.append(q_in_all)
-        fields_all = jnp.concatenate(parts, axis=0)
-
-        mono_dyn = bool(equation.monotone_dynamics)
-        n_unlim = 0 if mono_dyn else 4
-        n_nolow = 4 + len(modal_names) + len(unconserved_active)
-        high_all, low_all = _sl_metal.interp_3d_cubic_metal(
-            fields_all,
-            dep.full.cartesian,
-            dep.full.sigma,
-            grid,
-            centers_np,
-            n_unlim=n_unlim,
-            n_nolow=n_nolow,
-            ref_temp_np=(
-                np.asarray(equation.reference_temperature) if mono_dyn else None
-            ),
-            t_ref_channel=3 if mono_dyn else -1,
-        )
-        u_dep, v_dep = semi_lagrangian._finish_wind_transport(
-            high_all[:3],
-            dep.full,
-            grid,
-            rotate=True,
-            planetary_rotation_rate=equation._planetary_rotation_rate,
-        )
-        vorticity, divergence = spherical_harmonic.uv_nodal_to_vor_div_modal(
-            grid, u_dep, v_dep, clip=False
-        )
-        t_var_out = high_all[3]
-
-        log_sp_nodal = grid.to_nodal(state.log_surface_pressure)
-        if equation.terrain_smoothed_log_sp:
-            correction = grid.to_nodal(
-                primitive_equations._log_sp_terrain_correction_modal(equation)
-            )
-            log_sp_nodal = log_sp_nodal + correction
-        dep2_lon, dep2_slat = semi_lagrangian.cartesian_to_lon_sin_lat(
-            dep.horizontal.cartesian
-        )
-        log_sp_out = _interp_2d_single(
-            log_sp_nodal, grid, dep2_lon, dep2_slat, h_order, mono_dyn
-        )
-        if equation.terrain_smoothed_log_sp:
-            log_sp_out = log_sp_out - correction
-        log_sp_modal = grid.clip_wavenumbers(grid.to_modal(log_sp_out))
-
-        off = 4
-        modal_tracers_out = {}
-        for i, n in enumerate(modal_names):
-            modal_tracers_out[n] = grid.to_modal(high_all[off + i])
-        off += len(modal_names)
-
-        transported = primitive_equations.State(
-            vorticity=vorticity,
-            divergence=divergence,
-            temperature_variation=grid.to_modal(t_var_out),
-            log_surface_pressure=log_sp_modal,
-            tracers=modal_tracers_out,
-            sim_time=state.sim_time,
-        )
-        transported = grid.clip_wavenumbers(transported)
-
-        nodal_out: dict[str, jnp.ndarray] = dict(nodal_passthrough)
-        for i, n in enumerate(unconserved_active):
-            nodal_out[n] = high_all[off + i]
-        off += len(unconserved_active)
-
-        if conserved_active:
-            assert q_in_all is not None and low_all is not None
-            q_high_all = high_all[off:]
-            m_in = cell_air_mass(
-                equation.coords, grid.to_nodal(state.log_surface_pressure)
-            )
-            m_out = cell_air_mass(
-                equation.coords, grid.to_nodal(transported.log_surface_pressure)
-            )
-            targets = jnp.sum(q_in_all * m_in[jnp.newaxis], axis=(1, 2, 3))
-            q_fixed = bermejo_conde_correction_batch(
-                q_high_all, low_all, targets, m_out
-            )
-            for i, n in enumerate(conserved_active):
-                nodal_out[n] = q_fixed[i]
-        return transported.replace(tracers={**transported.tracers, **nodal_out})
-
-    need_linear_sub = bool(conserved_active)
-    dep_lon, dep_slat = semi_lagrangian.cartesian_to_lon_sin_lat(
-        dep.full.cartesian
-    )
-    h_st, lin_lon_w, lin_lat_w = _horizontal_stencil_fast(
-        grid, dep_lon, dep_slat, h_order, want_linear_subweights=need_linear_sub
-    )
-    lev_idx, lev_w, bracket_offset, fraction = _vertical_stencil_fast(
-        dep.full.sigma, centers_np, v_order
-    )
-
-    # 1. Dynamics 3-D pack: 3 Cartesian wind components + nodal T'
-    u, v = spherical_harmonic.vor_div_to_uv_nodal(
-        grid, state.vorticity, state.divergence, clip=False
-    )
-    lon_mesh, sin_lat_mesh = grid.nodal_mesh
-    wind_cart = semi_lagrangian.cartesian_wind(u, v, lon_mesh, sin_lat_mesh)
-    t_var_nodal = grid.to_nodal(state.temperature_variation)
-    dyn_pack = jnp.concatenate(
-        [wind_cart, t_var_nodal[jnp.newaxis]], axis=0
-    )
-    dyn_interp, _ = _interp_3d_pack(
-        dyn_pack,
-        grid,
-        h_st,
-        None,
-        None,
-        lev_idx,
-        lev_w,
-        bracket_offset,
-        fraction,
-        h_order=h_order,
-        v_order=v_order,
-        monotone=bool(equation.monotone_dynamics),
-        need_low=False,
-        ref_last_channel=(
-            equation.reference_temperature
-            if equation.monotone_dynamics
-            else None
-        ),
-    )
-    u_dep, v_dep = semi_lagrangian._finish_wind_transport(
-        dyn_interp[:3],
-        dep.full,
-        grid,
-        rotate=True,
-        planetary_rotation_rate=equation._planetary_rotation_rate,
-    )
-    vorticity, divergence = spherical_harmonic.uv_nodal_to_vor_div_modal(
-        grid, u_dep, v_dep, clip=False
-    )
-    t_var_out = dyn_interp[3]
-
-    # 2. Surface pressure 2-D transport
-    log_sp_nodal = grid.to_nodal(state.log_surface_pressure)
-    if equation.terrain_smoothed_log_sp:
-        correction = grid.to_nodal(
-            primitive_equations._log_sp_terrain_correction_modal(equation)
-        )
-        log_sp_nodal = log_sp_nodal + correction
-    dep2_lon, dep2_slat = semi_lagrangian.cartesian_to_lon_sin_lat(
-        dep.horizontal.cartesian
-    )
-    log_sp_out = _interp_2d_single(
-        log_sp_nodal,
-        grid,
-        dep2_lon,
-        dep2_slat,
-        h_order,
-        bool(equation.monotone_dynamics),
-    )
-    if equation.terrain_smoothed_log_sp:
-        log_sp_out = log_sp_out - correction
-    log_sp_modal = grid.clip_wavenumbers(grid.to_modal(log_sp_out))
-
-    # 3. Modal tracers (when nodal_humidity=False or custom modal tracers exist)
-    modal_names = [
-        n for n in state.tracers if n not in equation.nodal_tracers
-    ]
-    modal_tracers_out = {}
-    if modal_names:
-        m_stack = jnp.stack([grid.to_nodal(state.tracers[n]) for n in modal_names])
-        m_high, _ = _interp_3d_pack(
-            m_stack,
-            grid,
-            h_st,
-            None,
-            None,
-            lev_idx,
-            lev_w,
-            bracket_offset,
-            fraction,
-            h_order=h_order,
-            v_order=v_order,
-            monotone=bool(equation.monotone_tracers),
-            need_low=False,
-        )
-        for i, n in enumerate(modal_names):
-            modal_tracers_out[n] = grid.to_modal(m_high[i])
-
-    transported = primitive_equations.State(
-        vorticity=vorticity,
-        divergence=divergence,
-        temperature_variation=grid.to_modal(t_var_out),
-        log_surface_pressure=log_sp_modal,
-        tracers=modal_tracers_out,
-        sim_time=state.sim_time,
-    )
-    transported = grid.clip_wavenumbers(transported)
-
-    # 4. Nodal tracers in SLC/cache-friendly packs + vectorized Bermejo-Conde
-    nodal_out: dict[str, jnp.ndarray] = dict(nodal_passthrough)
-    if unconserved_active:
-        u_stack = jnp.stack([state.tracers[n] for n in unconserved_active])
-        u_high, _ = _interp_3d_pack(
-            u_stack,
-            grid,
-            h_st,
-            None,
-            None,
-            lev_idx,
-            lev_w,
-            bracket_offset,
-            fraction,
-            h_order=h_order,
-            v_order=v_order,
-            monotone=bool(equation.monotone_tracers),
-            need_low=False,
-        )
-        for i, n in enumerate(unconserved_active):
-            nodal_out[n] = u_high[i]
-
-    if conserved_active:
-        q_in_all = jnp.stack([state.tracers[n] for n in conserved_active])
-        high_parts = []
-        low_parts = []
-        for s0 in range(0, len(conserved_active), _TRACER_PACK_SIZE):
-            s1 = min(s0 + _TRACER_PACK_SIZE, len(conserved_active))
-            hp, lp = _interp_3d_pack(
-                q_in_all[s0:s1],
-                grid,
-                h_st,
-                lin_lon_w,
-                lin_lat_w,
-                lev_idx,
-                lev_w,
-                bracket_offset,
-                fraction,
-                h_order=h_order,
-                v_order=v_order,
-                monotone=bool(equation.monotone_tracers),
-                need_low=True,
-            )
-            high_parts.append(hp)
-            low_parts.append(lp)
-        q_high_all = (
-            jnp.concatenate(high_parts, axis=0)
-            if len(high_parts) > 1
-            else high_parts[0]
-        )
-        q_low_all = (
-            jnp.concatenate(low_parts, axis=0)
-            if len(low_parts) > 1
-            else low_parts[0]
-        )
-        m_in = cell_air_mass(
-            equation.coords, grid.to_nodal(state.log_surface_pressure)
-        )
-        m_out = cell_air_mass(
-            equation.coords, grid.to_nodal(transported.log_surface_pressure)
-        )
-        targets = jnp.sum(q_in_all * m_in[jnp.newaxis], axis=(1, 2, 3))
-        q_fixed = bermejo_conde_correction_batch(
-            q_high_all, q_low_all, targets, m_out
-        )
-        for i, n in enumerate(conserved_active):
-            nodal_out[n] = q_fixed[i]
-
-    return transported.replace(tracers={**transported.tracers, **nodal_out})
 
 
-def _finish_metal_transport(
-    equation,
-    modal_state_template,
-    nodal_tracers_in: dict[str, jnp.ndarray],
-    dep_full_cart: jnp.ndarray,
-    dep_full_sigma: jnp.ndarray,
-    log_sp_modal: jnp.ndarray,
-    high_all: jnp.ndarray,
-    active_nodal_tracers: frozenset[str] | None,
-):
-    """Fused JAX post-step after `interp_3d_cubic_metal` (with MLX BC applied)."""
-    grid = equation.coords.horizontal
-    do_local_fixer = bool(getattr(equation, "local_mass_fixer", False))
-    fixed_names_cfg = getattr(equation, "mass_fixed_tracers", None)
-    fixed_set = (
-        set(equation.nodal_tracers)
-        if fixed_names_cfg is None
-        else set(fixed_names_cfg)
-    )
-    nodal_all = [n for n in equation.nodal_tracers if n in nodal_tracers_in]
-    if active_nodal_tracers is not None:
-        nodal_active = [n for n in nodal_all if n in active_nodal_tracers]
-        nodal_passthrough = {
-            n: nodal_tracers_in[n]
-            for n in nodal_all
-            if n not in active_nodal_tracers
-        }
-    else:
-        nodal_active = nodal_all
-        nodal_passthrough = {}
-    conserved_active = (
-        [n for n in nodal_active if n in fixed_set] if do_local_fixer else []
-    )
-    conserved_set = set(conserved_active)
-    unconserved_active = [n for n in nodal_active if n not in conserved_set]
-    modal_names = list(modal_state_template.tracers.keys())
-
-    dep_full = semi_lagrangian.DeparturePoints(
-        cartesian=dep_full_cart, sigma=dep_full_sigma
-    )
-    u_dep, v_dep = semi_lagrangian._finish_wind_transport(
-        high_all[:3],
-        dep_full,
-        grid,
-        rotate=True,
-        planetary_rotation_rate=equation._planetary_rotation_rate,
-    )
-    vorticity, divergence = spherical_harmonic.uv_nodal_to_vor_div_modal(
-        grid, u_dep, v_dep, clip=False
-    )
-    t_var_out = high_all[3]
-
-    off = 4
-    modal_tracers_out = {}
-    for i, n in enumerate(modal_names):
-        modal_tracers_out[n] = grid.to_modal(high_all[off + i])
-    off += len(modal_names)
-
-    transported_modal = primitive_equations.State(
-        vorticity=vorticity,
-        divergence=divergence,
-        temperature_variation=grid.to_modal(t_var_out),
-        log_surface_pressure=log_sp_modal,
-        tracers=modal_tracers_out,
-        sim_time=modal_state_template.sim_time,
-    )
-    transported_modal = grid.clip_wavenumbers(transported_modal)
-
-    nodal_out: dict[str, jnp.ndarray] = dict(nodal_passthrough)
-    for i, n in enumerate(unconserved_active):
-        nodal_out[n] = high_all[off + i]
-    off += len(unconserved_active)
-    for i, n in enumerate(conserved_active):
-        nodal_out[n] = high_all[off + i]
-    return transported_modal, nodal_out
 
 
 def _departure_2d_fast(
@@ -1018,527 +337,124 @@ def _prep_metal_transport_2d_dyn_only(
     return fields_dyn, log_sp_modal, m_in, m_out
 
 
-def build_mps_concrete_step_fn(dycore):
-    """Build 3-JIT + 2-Metal-pass step closure for concrete `DinosaurDycore.step`."""
-    from jcm.dycore.dinosaur.dycore import _proportional_mass_scale
-    from jcm.dycore.dinosaur.log_pressure_interpolation import (
-        _LogPressureVerticalInterpolation,
-    )
+
+
+def unsupported_reason(dycore, tracer_keys: tuple[str, ...]) -> str | None:
+    """Return why the Metal step cannot advance ``dycore``, or ``None`` if it can.
+
+    ``tracer_keys`` are the dynamics state's nodal tracers other than humidity.
+    """
+    from jcm.filters import MassConservingPositivity
 
     eq = dycore._primitive
-    # The fused Metal pass applies the quasi-monotone limiter to every tracer
-    # channel it transports, nodal or modal, so it reproduces the JAX step only
-    # when the dycore limits tracers too; ``monotone_tracers=False`` keeps the
-    # standard step.
-    if not (
-        _sl_metal.is_available()
-        and eq.interpolation_order == "cubic"
-        and eq.vertical_interpolation_order == "cubic"
-        and bool(eq.monotone_tracers)
-    ):
-        return None
-
-    dt = dycore._dt
-    alpha = (0.5 + dycore.off_centering) * dt
-    beta = (0.5 - dycore.off_centering) * dt
-    grid = eq.coords.horizontal
-    lon_mesh, sin_lat_mesh = grid.nodal_mesh
-
-    raw_v_nodes = (
-        eq._reference_vertical_nodes
-        if hasattr(eq, "_reference_vertical_nodes")
-        else eq._vertical_nodes
-    )
-    raw_centers_np = np.asarray(raw_v_nodes.centers)
-    raw_boundaries_np = np.asarray(raw_v_nodes.boundaries)
-    use_log_p = isinstance(eq, _LogPressureVerticalInterpolation)
-
-    _, v_nodes = eq._tracer_interpolation_geometry(
-        primitive_equations.PrimitiveDeparturePoints(
-            full=semi_lagrangian.DeparturePoints(
-                cartesian=jnp.ones((3, 1)), sigma=jnp.ones((1,))
-            ),
-            horizontal=semi_lagrangian.DeparturePoints(
-                cartesian=jnp.ones((3, 1)), sigma=None
-            ),
-        )
-    )
-    interp_centers_np = np.asarray(v_nodes.centers)
-    mono_dyn = bool(eq.monotone_dynamics)
-    ref_np = np.asarray(eq.reference_temperature) if mono_dyn else None
-    t_ref_ch = 3 if mono_dyn else -1
-    n_unlim = 0 if mono_dyn else 4
-    dep_iters = int(eq.departure_iterations)
-
-    coupled = frozenset(
-        k for k in (eq.humidity_key, *(eq.cloud_keys or ())) if k is not None
-    )
-    nodal_set = frozenset(eq.nodal_tracers)
-    do_lf = bool(getattr(eq, "local_mass_fixer", False))
-    do_global_fixer = bool(
-        dycore._nodal_tracers and dycore._sl_options.get("mass_fixer", True)
-    )
-    do_hum_fixer = bool(dycore.humidity_mass_fixer and not dycore.nodal_humidity)
-    quad_w = jnp.asarray(dycore.coords.horizontal.quadrature_weights)
-    dummy_sig = jnp.zeros((1,), dtype=jnp.float32)
-    tmap = jax.tree_util.tree_map
-
-    def _split_modal_nodal(st):
-        m_tr = {k: v for k, v in st.tracers.items() if k not in nodal_set}
-        n_tr = {k: v for k, v in st.tracers.items() if k in nodal_set}
-        return st.replace(tracers=m_tr), n_tr
-
-    def _nolow_count(state_tracers_keys, active_set):
-        nodal_all = [n for n in eq.nodal_tracers if n in state_tracers_keys]
-        nodal_act = (
-            [n for n in nodal_all if n in active_set]
-            if active_set is not None
-            else nodal_all
-        )
-        fixed_cfg = getattr(eq, "mass_fixed_tracers", None)
-        fixed_set = (
-            set(eq.nodal_tracers) if fixed_cfg is None else set(fixed_cfg)
-        )
-        cons = [n for n in nodal_act if n in fixed_set] if do_lf else []
-        uncons = [n for n in nodal_act if n not in set(cons)]
-        modals = [n for n in state_tracers_keys if n not in eq.nodal_tracers]
-        return 4 + len(modals) + len(uncons)
-
-    @jax.jit
-    def _pre_stage1(state, physics_tendency):
-        x0 = dycore._apply_physics_tendency(state, physics_tendency)
-        w_ref = (
-            dycore._nodal_tracer_column_weight(x0) * quad_w
-            if do_global_fixer
-            else None
-        )
-        x0_for_hum = x0 if do_hum_fixer else None
-        x0_m, x0_nodal = _split_modal_nodal(x0)
-        coupled_nodal = {k: v for k, v in x0_nodal.items() if k in coupled}
-        x0_for_n = x0_m.replace(tracers={**x0_m.tracers, **coupled_nodal})
-        n0 = eq.nonadvective_terms(x0_for_n)
-        n0_m, _ = _split_modal_nodal(n0)
-        l0_m = eq.implicit_terms(x0_m)
-        v0 = eq.nodal_velocities(x0_m)
-        wind0_3d = semi_lagrangian.cartesian_wind(
-            v0.u, v0.v, lon_mesh, sin_lat_mesh
-        )
-        dep1_2d = _departure_2d_fast(eq, v0, dt, None)
-        bkt1_m = tmap(
-            lambda x, lin, n: x + beta * lin + dt * n, x0_m, l0_m, n0_m
-        )
-        bkt2_m = tmap(lambda x, lin, n: x + beta * (lin + n), x0_m, l0_m, n0_m)
-        prep1 = _prep_metal_transport_2d(
-            eq, bkt1_m, coupled_nodal, dep1_2d, coupled
-        )
-        return (
-            x0_for_hum,
-            w_ref,
-            x0_nodal,
-            v0,
-            wind0_3d,
-            dep1_2d,
-            bkt1_m,
-            bkt2_m,
-            prep1,
-        )
-
-    @jax.jit
-    def _mid_stage(
-        x0_nodal, v0, dep1_2d, bkt1_m, bkt2_m, dep1_cart, lps1, high1
-    ):
-        coupled_nodal = {k: v for k, v in x0_nodal.items() if k in coupled}
-        tr1_m, tr1_nodal = _finish_metal_transport(
-            eq, bkt1_m, coupled_nodal, dep1_cart, dummy_sig, lps1, high1, coupled
-        )
-        x_star_m = eq.implicit_inverse(tr1_m, alpha)
-        v_star = eq.nodal_velocities(x_star_m)
-        v_mid = tmap(lambda a, b: 0.5 * (a + b), v0, v_star)
-        wind_mid_3d = semi_lagrangian.cartesian_wind(
-            v_mid.u, v_mid.v, lon_mesh, sin_lat_mesh
-        )
-        dep2_2d = _departure_2d_fast(eq, v_mid, dt, dep1_2d)
-        x_star_for_n = x_star_m.replace(
-            tracers={**x_star_m.tracers, **tr1_nodal}
-        )
-        n_star_m, _ = _split_modal_nodal(eq.nonadvective_terms(x_star_for_n))
-        prep2 = _prep_metal_transport_2d(eq, bkt2_m, x0_nodal, dep2_2d, None)
-        return n_star_m, wind_mid_3d, v_mid.sigma_dot, prep2
-
-    @partial(jax.jit, static_argnames=("need_w_new",))
-    def _post_stage2_dyn(
-        state_in_m,
-        bkt2_m,
-        n_star_m,
-        dep2_cart,
-        lps2,
-        high2_dyn,
-        need_w_new: bool,
-    ):
-        dep_full = semi_lagrangian.DeparturePoints(
-            cartesian=dep2_cart, sigma=dummy_sig
-        )
-        u_dep, v_dep = semi_lagrangian._finish_wind_transport(
-            high2_dyn[:3],
-            dep_full,
-            grid,
-            rotate=True,
-            planetary_rotation_rate=eq._planetary_rotation_rate,
-        )
-        vorticity, divergence = spherical_harmonic.uv_nodal_to_vor_div_modal(
-            grid, u_dep, v_dep, clip=False
-        )
-        t_var_out = high2_dyn[3]
-
-        modal_names = list(bkt2_m.tracers.keys())
-        off = 4
-        modal_tracers_out = {}
-        for i, n in enumerate(modal_names):
-            modal_tracers_out[n] = grid.to_modal(high2_dyn[off + i])
-
-        tr2_m = primitive_equations.State(
-            vorticity=vorticity,
-            divergence=divergence,
-            temperature_variation=grid.to_modal(t_var_out),
-            log_surface_pressure=lps2,
-            tracers=modal_tracers_out,
-            sim_time=bkt2_m.sim_time,
-        )
-        tr2_m = grid.clip_wavenumbers(tr2_m)
-        combined_m = tmap(lambda t, n: t + alpha * n, tr2_m, n_star_m)
-        next_m = eq.implicit_inverse(combined_m, alpha)
-        for f in dycore._filters:
-            next_m = f(state_in_m, next_m)
-        w_new = (
-            (dycore._nodal_tracer_column_weight(next_m) * quad_w)
-            if need_w_new
-            else None
-        )
-        return next_m, w_new
-
-    @jax.jit
-    def _post_stage2(
-        state_in_m,
-        x0_for_hum,
-        w_ref,
-        x0_nodal,
-        bkt2_m,
-        n_star_m,
-        glob_targets,
-        dep2_cart,
-        lps2,
-        high2,
-    ):
-        dep_full = semi_lagrangian.DeparturePoints(
-            cartesian=dep2_cart, sigma=dummy_sig
-        )
-        u_dep, v_dep = semi_lagrangian._finish_wind_transport(
-            high2[:3],
-            dep_full,
-            grid,
-            rotate=True,
-            planetary_rotation_rate=eq._planetary_rotation_rate,
-        )
-        vorticity, divergence = spherical_harmonic.uv_nodal_to_vor_div_modal(
-            grid, u_dep, v_dep, clip=False
-        )
-        t_var_out = high2[3]
-
-        modal_names = list(bkt2_m.tracers.keys())
-        off = 4
-        modal_tracers_out = {}
-        for i, n in enumerate(modal_names):
-            modal_tracers_out[n] = grid.to_modal(high2[off + i])
-        off += len(modal_names)
-
-        tr2_m = primitive_equations.State(
-            vorticity=vorticity,
-            divergence=divergence,
-            temperature_variation=grid.to_modal(t_var_out),
-            log_surface_pressure=lps2,
-            tracers=modal_tracers_out,
-            sim_time=bkt2_m.sim_time,
-        )
-        tr2_m = grid.clip_wavenumbers(tr2_m)
-        combined_m = tmap(lambda t, n: t + alpha * n, tr2_m, n_star_m)
-        next_m = eq.implicit_inverse(combined_m, alpha)
-        for f in dycore._filters:
-            next_m = f(state_in_m, next_m)
-
-        fixed_cfg = getattr(eq, "mass_fixed_tracers", None)
-        fixed_set = (
-            set(eq.nodal_tracers) if fixed_cfg is None else set(fixed_cfg)
-        )
-        nodal_all = [n for n in eq.nodal_tracers if n in x0_nodal]
-        conserved_active = (
-            [n for n in nodal_all if n in fixed_set] if do_lf else []
-        )
-        conserved_set = set(conserved_active)
-        unconserved_active = [n for n in nodal_all if n not in conserved_set]
-
-        nodal_out: dict[str, jnp.ndarray] = {}
-        for i, n in enumerate(unconserved_active):
-            nodal_out[n] = high2[off + i]
-        off += len(unconserved_active)
-
-        if do_global_fixer and do_lf and conserved_active:
-            w_new = dycore._nodal_tracer_column_weight(next_m) * quad_w
-            q_new_s = high2[off:]
-            currents = jnp.sum(q_new_s * w_new[jnp.newaxis], axis=(1, 2, 3))
-            scales = _proportional_mass_scale(
-                glob_targets, currents, q_new_s.dtype
-            )
-            q_scaled = q_new_s * scales[:, None, None, None]
-            for i, n in enumerate(conserved_active):
-                nodal_out[n] = q_scaled[i]
-            state_next = next_m.replace(
-                tracers={**next_m.tracers, **nodal_out}
-            )
-        else:
-            for i, n in enumerate(conserved_active):
-                nodal_out[n] = high2[off + i]
-            state_next = next_m.replace(
-                tracers={**next_m.tracers, **nodal_out}
-            )
-            if do_global_fixer:
-                x0_tmp = state_in_m.replace(
-                    log_surface_pressure=lps2, tracers=x0_nodal
-                )
-                w_new = dycore._nodal_tracer_column_weight(state_next) * quad_w
-                names_fix = [
-                    n for n in dycore.mass_fixed_tracers if n in state_next.tracers
-                ]
-                if names_fix:
-                    q_ref_s = jnp.stack([x0_tmp.tracers[n] for n in names_fix])
-                    q_new_s = jnp.stack([state_next.tracers[n] for n in names_fix])
-                    targets = jnp.sum(
-                        q_ref_s * w_ref[jnp.newaxis], axis=(1, 2, 3)
-                    )
-                    currents = jnp.sum(
-                        q_new_s * w_new[jnp.newaxis], axis=(1, 2, 3)
-                    )
-                    scales = _proportional_mass_scale(
-                        targets, currents, q_new_s.dtype
-                    )
-                    q_scaled = q_new_s * scales[:, None, None, None]
-                    state_next = state_next.replace(
-                        tracers={
-                            **state_next.tracers,
-                            **{n: q_scaled[i] for i, n in enumerate(names_fix)},
-                        }
-                    )
-
-        if do_hum_fixer:
-            state_next = dycore._fix_humidity_mass(x0_for_hum, state_next)
-        return state_next
-
-    def _run_step(state, physics_tendency):
-        t_keys = tuple(state.tracers.keys())
-        n_nl1 = _nolow_count(
-            tuple(k for k in t_keys if (k not in nodal_set) or (k in coupled)),
-            coupled,
-        )
-        n_nl2 = _nolow_count(t_keys, None)
-
-        (
-            x0_for_hum,
-            w_ref,
-            x0_nodal,
-            v0,
-            wind0_3d,
-            dep1_2d,
-            bkt1_m,
-            bkt2_m,
-            prep1,
-        ) = _pre_stage1(state, physics_tendency)
-        f1, lps1, min1, mout1 = prep1
-        high1, dc1, dc1_mx, ds1_mx, _ = _sl_metal.dep_and_interp_3d_metal(
-            f1,
-            wind0_3d,
-            v0.sigma_dot,
-            grid,
-            dt=dt,
-            iterations=dep_iters,
-            raw_centers_np=raw_centers_np,
-            raw_boundaries_np=raw_boundaries_np,
-            interp_centers_np=interp_centers_np,
-            use_log_p=use_log_p,
-            n_unlim=n_unlim,
-            n_nolow=n_nl1,
-            ref_temp_np=ref_np,
-            t_ref_channel=t_ref_ch,
-            m_in_jax=min1,
-            m_out_jax=mout1,
-            want_raw_dep_mx=True,
-        )
-
-        n_star_m, wind_mid_3d, sdot_mid, prep2 = _mid_stage(
-            x0_nodal, v0, dep1_2d, bkt1_m, bkt2_m, dc1, lps1, high1
-        )
-        f2, lps2, min2, mout2 = prep2
-        state_in_m, _ = _split_modal_nodal(state)
-        use_mlx_glob = bool(
-            do_global_fixer
-            and do_lf
-            and not do_hum_fixer
-            and len(x0_nodal) > 0
-        )
-        if use_mlx_glob:
-            n_dyn = 4 + len(bkt2_m.tracers)
-            (
-                high2_dyn,
-                dc2,
-                combined_mx,
-                _,
-                glob_tar_mx,
-            ) = _sl_metal.dep_and_interp_3d_metal(
-                f2,
-                wind_mid_3d,
-                sdot_mid,
-                grid,
-                dt=dt,
-                iterations=dep_iters,
-                raw_centers_np=raw_centers_np,
-                raw_boundaries_np=raw_boundaries_np,
-                interp_centers_np=interp_centers_np,
-                use_log_p=use_log_p,
-                n_unlim=n_unlim,
-                n_nolow=n_nl2,
-                ref_temp_np=ref_np,
-                t_ref_channel=t_ref_ch,
-                m_in_jax=min2,
-                m_out_jax=mout2,
-                w_ref_jax=w_ref,
-                init_dep_cart_mx=dc1_mx,
-                init_dep_sig_mx=ds1_mx,
-                want_raw_dep_mx=False,
-                return_combined_mx=True,
-            )
-            del f2
-            # Trim high2_dyn inside MLX before _post_stage2_dyn only needs [:n_dyn]
-            next_m, w_new = _post_stage2_dyn(
-                state_in_m, bkt2_m, n_star_m, dc2, lps2, high2_dyn[:n_dyn], True
-            )
-            nodal_fixed_mx = _sl_metal.apply_global_mass_fixer_mlx(
-                combined_mx,
-                glob_tar_mx,
-                w_new,
-                n_dyn=n_dyn,
-                n_nolow=n_nl2,
-            )
-            del combined_mx
-            import mlx.core as mx
-
-            mx.eval(nodal_fixed_mx)
-            mps_dev = runtime.device()
-            nodal_fixed_j = jax.device_put(
-                np.array(nodal_fixed_mx, copy=False), mps_dev
-            )
-            fixed_cfg = getattr(eq, "mass_fixed_tracers", None)
-            fixed_set = (
-                set(eq.nodal_tracers) if fixed_cfg is None else set(fixed_cfg)
-            )
-            nodal_all = [n for n in eq.nodal_tracers if n in x0_nodal]
-            conserved_active = [n for n in nodal_all if n in fixed_set]
-            conserved_set = set(conserved_active)
-            unconserved_active = [
-                n for n in nodal_all if n not in conserved_set
-            ]
-            s2_names = unconserved_active + conserved_active
-            nodal_out = {n: nodal_fixed_j[i] for i, n in enumerate(s2_names)}
-            return next_m.replace(tracers={**next_m.tracers, **nodal_out})
-
-        high2, dc2, _, _, glob_targets = _sl_metal.dep_and_interp_3d_metal(
-            f2,
-            wind_mid_3d,
-            sdot_mid,
-            grid,
-            dt=dt,
-            iterations=dep_iters,
-            raw_centers_np=raw_centers_np,
-            raw_boundaries_np=raw_boundaries_np,
-            interp_centers_np=interp_centers_np,
-            use_log_p=use_log_p,
-            n_unlim=n_unlim,
-            n_nolow=n_nl2,
-            ref_temp_np=ref_np,
-            t_ref_channel=t_ref_ch,
-            m_in_jax=min2,
-            m_out_jax=mout2,
-            w_ref_jax=w_ref if (do_global_fixer and do_lf) else None,
-            init_dep_cart_mx=dc1_mx,
-            init_dep_sig_mx=ds1_mx,
-            want_raw_dep_mx=False,
-        )
-        del f2
-        x0_nodal_post = (
-            {k: None for k in x0_nodal}
-            if (do_global_fixer and do_lf) or not do_global_fixer
-            else x0_nodal
-        )
-
-        return _post_stage2(
-            state_in_m,
-            x0_for_hum,
-            None if (do_global_fixer and do_lf) else w_ref,
-            x0_nodal_post,
-            bkt2_m,
-            n_star_m,
-            glob_targets,
-            dc2,
-            lps2,
-            high2,
-        )
-
-    return _run_step
-
-
-def build_mps_mlx_step_bundle(dycore, tracer_keys: tuple[str, ...]):
-    """Build MLX-resident nodal-tracer dycore step bundle for ``run_from_state_mps``."""
+    if not dycore.nodal_humidity:
+        return "specific humidity is not transported on the grid (nodal_humidity is off)"
+    if eq.interpolation_order != "cubic" or eq.vertical_interpolation_order != "cubic":
+        return ("the semi-Lagrangian interpolation is not cubic in both the "
+                "horizontal and the vertical")
+    if not eq.monotone_tracers:
+        return "the semi-Lagrangian tracer limiter (monotone_tracers) is off"
+    if dycore.tracer_filter is not None and not isinstance(
+            dycore.tracer_filter, MassConservingPositivity):
+        return ("the tracer filter is not the mass-conserving positivity "
+                "filter, the only one the kernels implement")
+    if set(("specific_humidity", *tracer_keys)) != set(eq.nodal_tracers):
+        return "the tracers of the state are not the dycore's nodal tracers"
+    if (dycore._nodal_tracers and dycore._sl_options.get("mass_fixer", True)
+            and not getattr(eq, "local_mass_fixer", False)):
+        return ("the global tracer mass fixer is on without the local one, "
+                "a combination the kernels do not implement")
     from dinosaur.scales import units
+
+    specs = dycore._physics_specs
+    dt = float(dycore._dt)
+    nd_rate = float(specs.nondimensionalize(1.0 * units.dimensionless / units.second))
+    if (abs(float(specs.nondimensionalize(1.0 * units.dimensionless)) - 1.0) > 1e-12
+            or abs(float(specs.dimensionalize(1.0, units.dimensionless).m) - 1.0) > 1e-12
+            or abs(dt * nd_rate - dycore.dt_seconds) > 1e-9
+            or abs(dt - dycore.dt_seconds) > 1e-9):
+        return "the dycore's nondimensionalisation scales dimensionless fields or the time step"
+    return None
+
+
+#: The bundles built for each dycore, as ``(configuration, {tracer_keys: bundle})``.
+_BUNDLES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+class _Configuration:
+    """What :func:`_build` reads from a dycore, to tell whether a bundle is stale.
+
+    The dycore replaces its primitive equations when the set of tracers or the
+    transport scheme changes (its ``tracer_specs`` setter can do that after
+    construction) and its filters when the frictional heating changes, and a
+    bundle holds both. Nothing here keeps the dycore alive: the filters hold
+    it, so they are not stored, and the primitive equations are held weakly.
+    """
+
+    def __init__(self, dycore) -> None:
+        self.primitive = weakref.ref(dycore._primitive)
+        self.tracer_filter = dycore.tracer_filter
+        self.values = self._values(dycore)
+
+    @staticmethod
+    def _values(dycore) -> tuple:
+        return (
+            dycore._advection,
+            tuple(dycore._nodal_tracers),
+            tuple(dycore._unconserved_tracers()),
+            bool(dycore.frictional_heating),
+            float(dycore._dt),
+            float(dycore.off_centering),
+            dict(dycore._sl_options),
+            dycore.diffusion,
+        )
+
+    def matches(self, dycore) -> bool:
+        return (self.primitive() is dycore._primitive
+                and self.tracer_filter is dycore.tracer_filter
+                and self.values == self._values(dycore))
+
+
+def step_bundle(dycore, tracer_keys: tuple[str, ...]):
+    """Return the Metal step functions of ``dycore``, built once per configuration.
+
+    ``tracer_keys`` are the nodal tracers of the dynamics state other than
+    humidity, in state order. The dycore must pass :func:`unsupported_reason`.
+    """
+    tracer_keys = tuple(tracer_keys)
+    cached = _BUNDLES.get(dycore)
+    if cached is None or not cached[0].matches(dycore):
+        cached = (_Configuration(dycore), {})
+        _BUNDLES[dycore] = cached
+    bundles = cached[1]
+    if tracer_keys not in bundles:
+        reason = unsupported_reason(dycore, tracer_keys)
+        if reason is not None:
+            raise ValueError(f"the Metal dycore step cannot advance this dycore: {reason}")
+        bundles[tracer_keys] = _build(dycore, tracer_keys)
+    return bundles[tracer_keys]
+
+
+def _build(dycore, tracer_keys: tuple[str, ...]):
+    """Build the step functions; see :func:`step_bundle`."""
     from jcm.dycore.dinosaur.log_pressure_interpolation import (
         _LogPressureVerticalInterpolation,
     )
     from jcm.filters import MassConservingPositivity
 
+    # The functions below outlive this call and read the dycore when they are
+    # traced; a weak reference lets the dycore go while a bundle is cached.
+    dycore = weakref.proxy(dycore)
     eq = dycore._primitive
     has_mcp = isinstance(dycore.tracer_filter, MassConservingPositivity)
-    if not (
-        _sl_metal.is_available()
-        and eq.interpolation_order == "cubic"
-        and eq.vertical_interpolation_order == "cubic"
-        and bool(eq.monotone_tracers)
-        and dycore.nodal_humidity
-        and (dycore.tracer_filter is None or has_mcp)
-    ):
-        return None
-
     canon_names = ("specific_humidity",) + tuple(tracer_keys)
     nodal_set = frozenset(eq.nodal_tracers)
-    if set(canon_names) != set(nodal_set):
-        return None
 
     do_lf = bool(getattr(eq, "local_mass_fixer", False))
     do_global_fixer = bool(
         dycore._nodal_tracers and dycore._sl_options.get("mass_fixer", True)
     )
-    if do_global_fixer and not do_lf:
-        return None
-
-    specs = dycore._physics_specs
-    nd_dim = float(specs.nondimensionalize(1.0 * units.dimensionless))
-    dim_dim = float(specs.dimensionalize(1.0, units.dimensionless).m)
-    nd_rate = float(
-        specs.nondimensionalize(1.0 * units.dimensionless / units.second)
-    )
     dt = float(dycore._dt)
-    if (
-        abs(nd_dim - 1.0) > 1e-12
-        or abs(dim_dim - 1.0) > 1e-12
-        or abs(dt * nd_rate - dycore.dt_seconds) > 1e-9
-        or abs(dt - dycore.dt_seconds) > 1e-9
-    ):
-        return None
 
     alpha = (0.5 + dycore.off_centering) * dt
     beta = (0.5 - dycore.off_centering) * dt

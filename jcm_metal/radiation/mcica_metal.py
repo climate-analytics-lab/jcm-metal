@@ -1,21 +1,18 @@
-"""Coalesced Apple Silicon Metal kernel for McICA sub-column generation & cloud cover.
+"""Apple Silicon Metal kernel for McICA sub-column generation and cloud cover.
 
-Fuses 20-round ``threefry2x32`` PRNG key splitting, uniform variate generation,
-vertical overlap rank-chain recurrence (``maximum_random``, ``exponential``, and
-``random``), surface-first ``uint8`` mask orientation, and ``total_cloud_cover`` /
-``total_cloud_cover_tau`` column diagnostics into a single register-resident Metal
-kernel (``32`` contiguous columns per SIMD-group, ``zero`` global intermediate
-buffers).
+One register-resident kernel (32 contiguous columns per SIMD-group, no global
+intermediate buffers) does the ``threefry2x32`` key splitting, the uniform
+variates, the vertical overlap recurrence (``maximum_random``, ``exponential``
+and ``random``), the surface-first ``uint8`` mask orientation, and the
+``total_cloud_cover`` / ``total_cloud_cover_tau`` column diagnostics.
 
-The masks match ``mcica.generate_subcolumns_batch`` bit-for-bit on default
-partitionable ``threefry2x32`` keys. The cover diagnostics are counts over
-the same masks divided by the sub-column total, as the JAX path does; the
-column optical-depth sum for ``total_cloud_cover_tau`` is accumulated level by
-level here, so a column within a few ulps of the threshold may round the other
-way. The kernel keeps the ``(nlev, n_gpt, ncols)`` ``uint8`` masks
-directly in MLX GPU memory for ``rrtmgp.rte.metal_kernels``. Used only for
-concrete (non-traced) forward calls on ``mps``; traced or non-Metal calls use
-``mcica.generate_subcolumns_batch`` unchanged.
+The masks match ``mcica.generate_subcolumns_batch`` bit for bit on partitionable
+``threefry2x32`` keys. The cover diagnostics are counts over the same masks
+divided by the sub-column total, as in the JAX code; the column optical-depth
+sum for ``total_cloud_cover_tau`` is accumulated level by level here, so a
+column within a few ulps of the threshold may round the other way. The
+``(nlev, n_gpt, ncols)`` ``uint8`` masks stay in MLX memory, where
+:func:`jcm_metal.radiation.two_stream_metal.solve_lw_sw_zc_metal` reads them.
 """
 
 from __future__ import annotations
