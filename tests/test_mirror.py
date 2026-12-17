@@ -198,6 +198,20 @@ def test_edits_around_the_reference(package, edit):
     assert {k for k in before if now[k] != before[k]}
 
 
+def test_what_a_run_puts_in_a_cache_is_no_part_of_the_reference(package):
+    module = package(
+        ("UNUSED = 3.0", "UNUSED = 3.0\nMASK = None\nSEEN = {}"),
+        ("    return COEFFICIENT * x", "    global MASK\n"
+         "    MASK = (1.0, 2.0) if MASK is None else MASK\n"
+         "    SEEN.setdefault('k', 1.0)\n"
+         "    return COEFFICIENT * MASK[0] * x"))
+    before = _record(module)
+    assert module.MASK and module.SEEN
+    assert not {"reference_package:MASK", "reference_package:SEEN"} & set(before)
+    module.MASK, module.SEEN = None, {}
+    assert fingerprint.current(before) == before
+
+
 class _Setup:
     """A registry with mirrors of both terms, and a physics holding them."""
 

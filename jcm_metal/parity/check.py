@@ -17,7 +17,11 @@ loop and the dynamics copy, so they are recorded from the same trace.
 from __future__ import annotations
 
 import copy
+import ctypes
 import dataclasses
+import gc
+import os
+import sys
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -47,6 +51,9 @@ DISTURBED, UNITS = 4, 4
 #: sample it poorly: between two runs with no kernel but the dynamics, the mean
 #: difference of some fields is seven times that of the disturbed runs.
 WINDOW_MARGIN, WINDOW_SPARE, WINDOW_BIAS = 10.0, 0.01, 1e-4
+
+#: Resident memory above which the check drops the code it has compiled.
+MOST_RESIDENT_BYTES = 8e9
 
 
 class Reference:
@@ -193,27 +200,34 @@ class Reference:
                 run_jcm, self.request.initial_state,
                 margin=WINDOW_MARGIN, spare=WINDOW_SPARE,
                 least_bias=WINDOW_BIAS)
-            release_compiled_code()
+            release_memory()
         with REGISTRY.using(self.physics, self.selection(names, as_run)):
             return self._window.compare(
                 _window_result(model, run.run(model, self.request)),
                 **self._declared(self.with_needs(names)))
 
 
-def release_compiled_code() -> None:
-    """Drop compiled code if the process is running out of memory maps.
+def release_memory() -> None:
+    """Return freed memory to the system, and drop compiled code if that is a lot.
 
-    Linux allows a process some 65000, and each compiled function takes several.
-    What is needed again is compiled again, or read from the compile cache.
+    A step's temporary arrays leave several gigabytes with the allocator, and a CI
+    machine has 16. Each compiled function takes several memory maps, of which Linux
+    allows a process some 65000. What is needed again is compiled again, or read from
+    the compile cache.
     """
-    try:
-        limit = int(Path("/proc/sys/vm/max_map_count").read_text())
-        with open("/proc/self/maps") as maps:
-            used = sum(1 for _ in maps)
-    except OSError:
+    if sys.platform != "linux":
         return
-    if used > limit // 4:
+    allocator = ctypes.CDLL(None)
+    allocator.malloc_trim(0)
+    limit = int(Path("/proc/sys/vm/max_map_count").read_text())
+    with open("/proc/self/maps") as maps:
+        used = sum(1 for _ in maps)
+    resident = int(Path("/proc/self/statm").read_text().split()[1])
+    if (used > limit // 4
+            or resident * os.sysconf("SC_PAGE_SIZE") > MOST_RESIDENT_BYTES):
         jax.clear_caches()
+        gc.collect()
+        allocator.malloc_trim(0)
 
 
 def _window_result(model: Any, returned: tuple) -> dict[str, Any]:

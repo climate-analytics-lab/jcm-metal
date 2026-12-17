@@ -45,10 +45,10 @@ jobs:
         if: steps.status.outputs.stale == 'true'
         continue-on-error: true
         shell: bash -o pipefail {0}
-        run: jcm-metal parity --leave-one-out --write-lock | tee parity.txt
+        run: jcm-metal parity --leave-one-out --write-lock --cache .cache/world | tee parity.txt
       - name: See which parameters the recorded kernels still follow
         if: steps.status.outputs.stale == 'true'
-        run: jcm-metal parameters --write-lock
+        run: jcm-metal parameters --write-lock --cache .cache/world
       - name: Record the jcm code the kernels agree with
         if: steps.status.outputs.stale == 'true'
         run: |

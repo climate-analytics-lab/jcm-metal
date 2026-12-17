@@ -24,12 +24,19 @@ _KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
 
 
 
-def upload_luts(ham_packed: Any, ham_tables: Any):
-    """Return ``(bounds, sw_fine, sw_coarse, lw_fine, lw_coarse)`` as MLX arrays."""
-    sw_f = np.asarray(ham_packed["sw_fine"], dtype=np.float32).reshape(-1)
-    sw_c = np.asarray(ham_packed["sw_coarse"], dtype=np.float32).reshape(-1)
-    lw_f = np.asarray(ham_packed["lw_fine"], dtype=np.float32).reshape(-1)
-    lw_c = np.asarray(ham_packed["lw_coarse"], dtype=np.float32).reshape(-1)
+def upload_luts(ham_tables: Any):
+    """Return ``(bounds, sw_fine, sw_coarse, lw_fine, lw_coarse)`` as MLX arrays.
+
+    A table is flat, so the kernel finds an entry with one index, and a
+    shortwave entry holds extinction, albedo and asymmetry side by side.
+    """
+    def pack(lut):
+        fields = (lut.q_ext, lut.ssa, lut.g) if lut.sw else (lut.q_ext,)
+        return np.stack([np.asarray(f, dtype=np.float32) for f in fields],
+                        axis=-1).reshape(-1)
+
+    sw_f, sw_c, lw_f, lw_c = (pack(ham_tables[name]) for name in (
+        "sw_fine", "sw_coarse", "lw_fine", "lw_coarse"))
 
     bounds_rows = []
     for tname in ("sw_fine", "sw_coarse", "lw_fine", "lw_coarse"):

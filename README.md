@@ -32,6 +32,7 @@ was last compared with, and:
 
 ```bash
 jcm-metal status                 # which kernels has the installed jcm left behind?
+jcm-metal status --run +configuration=t63-echam-jam   # which would this run use?
 jcm-metal parity                 # compare every kernel with jcm
 jcm-metal parity --write-lock    # ... and record the jcm code they agree with
 ```
@@ -46,4 +47,19 @@ The `t63-echam-jam` family: ECHAM physics with RRTMGP radiation, two-moment clou
 M7 aerosol, on the dinosaur dynamical core with semi-Lagrangian transport, in float32.
 Derivatives, sharded runs and other compositions use jcm's own loop.
 
-STATUS_PLACEHOLDER
+## State of this prototype
+
+- **Agreement with jcm** is checked in the CPU emulator, on a synthetic T21 model in
+  which every process is active: each kernel alone, all together, and all but one, for
+  one step and for twelve steps of the run loop.
+- **Speed on a Mac has not been measured since the kernels moved here.** The code they come
+  from ([jax-gcm#1283](https://github.com/climate-analytics-lab/jax-gcm/pull/1283)) ran
+  `t63-echam-jam` at 106 simulated days per hour on a 10-core Apple M4, against 2.3 for
+  jcm's own loop on the same GPU and 1.6 on its CPU. Nor has the emulator been compared
+  with a real Apple GPU ([jax-gcm#1288](https://github.com/climate-analytics-lab/jax-gcm/issues/1288)).
+- It needs the `jcm.run_backends` hook, which is in a pull request to jax-gcm.
+  `jcm-ref.txt` names the jcm commit this version was compared with.
+
+On a Mac, first run `jcm-metal parity`, which then uses the real kernels, and after that
+jcm's `tools/benchmark.py --preset t63-echam-jam --f32 --gpu 0 --days 6`.
+

@@ -8,13 +8,28 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
+  check:
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: tests
+            run: |
+              ruff check .
+              jcm-metal status --settings
+              jcm-metal status --run +configuration=t63-echam-jam
+              pytest -q -m "not slow"
+              pytest -q -m slow
+          - check: parity
+            run: jcm-metal parity --leave-one-out --cache .cache/world
     env:
       JAX_PLATFORMS: cpu
       JCM_METAL_EMULATE: "1"
-      JCM_METAL_EMULATOR_CACHE: ${{ github.workspace }}/.emulator-cache
+      JCM_METAL_EMULATOR_CACHE: ${{ github.workspace }}/.cache/emulator
+      JCM_METAL_WORLD_CACHE: ${{ github.workspace }}/.cache/world
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,16 +39,15 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             jcm-ref.txt
+      # The compiled kernels, the test world and jcm's compiled step. All are
+      # looked up by what they were made from, so an old one is never wrong.
       - uses: actions/cache@v4
         with:
-          path: .emulator-cache
-          key: emulator-${{ runner.os }}-${{ github.sha }}
-          restore-keys: emulator-${{ runner.os }}-
+          path: .cache
+          key: ${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('jcm-ref.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ matrix.check }}-${{ runner.os }}-${{ hashFiles('jcm-ref.txt') }}-
       # jcm-ref.txt names the jcm commit the lock file was written against.
       - run: pip install "jcm[m7] @ git+https://github.com/climate-analytics-lab/jax-gcm@$(cat jcm-ref.txt)"
       - run: pip install -e ".[test]"
-      - run: ruff check .
-      - run: jcm-metal status --settings
-      - run: pytest -q -m "not slow"
-      - run: pytest -q -m slow
-      - run: jcm-metal parity --leave-one-out
+      - run: ${{ matrix.run }}

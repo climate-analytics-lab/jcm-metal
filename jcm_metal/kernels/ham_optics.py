@@ -137,8 +137,7 @@ class HamLutOpticsMirror(TermMirror):
 
     def __init__(self, term):
         super().__init__(term)
-        self._luts = ham_optics_metal.upload_luts(
-            term._ham_packed, term._ham_tables)
+        self._luts = ham_optics_metal.upload_luts(term._ham_tables)
         self._meta: tuple[Any, dict] | None = None
 
     @classmethod

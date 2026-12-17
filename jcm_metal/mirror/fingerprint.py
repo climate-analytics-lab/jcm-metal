@@ -147,6 +147,35 @@ def _bindings(path: str) -> dict[str, tuple[ast.AST, ...]]:
     return {name: tuple(nodes) for name, nodes in found.items()}
 
 
+@functools.lru_cache(maxsize=None)
+def _filled_in_running(path: str) -> frozenset[str]:
+    """Return a file's module-level names that hold what its functions put there.
+
+    Those are the names a function declares ``global`` and the containers that
+    start empty: caches, whose content is no part of the code.
+    """
+    tree = ast.parse(Path(path).read_text())
+    names = {name for node in ast.walk(tree) if isinstance(node, ast.Global)
+             for name in node.names}
+
+    def starts_empty(node):
+        value = getattr(node, "value", None)
+        if isinstance(value, ast.Call):
+            return (isinstance(value.func, ast.Name)
+                    and value.func.id in ("dict", "list", "set")
+                    and not (value.args or value.keywords))
+        return (isinstance(value, (ast.Dict, ast.List))
+                and not (getattr(value, "keys", None) or getattr(value, "elts", None)))
+
+    return frozenset(names | {name for name, nodes in _bindings(path).items()
+                              if all(starts_empty(node) for node in nodes)})
+
+
+def _is_filled_in_running(module: types.ModuleType | None, name: str) -> bool:
+    path = getattr(module, "__file__", None)
+    return bool(path) and path.endswith(".py") and name in _filled_in_running(path)
+
+
 def _bound(node: ast.AST, module: types.ModuleType,
            seen: frozenset[str] = frozenset()) -> tuple:
     """Return how the module-level names in ``node`` are bound, all the way down.
@@ -157,7 +186,9 @@ def _bound(node: ast.AST, module: types.ModuleType,
     for name in sorted({child.id for child in ast.walk(node)
                         if isinstance(child, ast.Name)} - seen):
         nodes = _bindings(module.__file__).get(name)
-        if nodes is None or _data_digest(getattr(module, name, None)) is not None:
+        if nodes is None or (
+                _data_digest(getattr(module, name, None)) is not None
+                and not _is_filled_in_running(module, name)):
             continue
         result.append((name, *(
             (_canonical(n), _bound(n, module, seen | {name})) for n in nodes)))
@@ -221,8 +252,11 @@ def _named_data(node: ast.AST, module: types.ModuleType, owner: type | None,
     found: dict[str, str] = {}
 
     def add(key: str, value: Any) -> None:
+        home, name = key.split(":")
+        if name.endswith("__") or _is_filled_in_running(sys.modules.get(home), name):
+            return
         digest = _data_digest(value)
-        if digest is not None and not key.endswith("__"):
+        if digest is not None:
             found[key] = digest
 
     for child in ast.walk(node):

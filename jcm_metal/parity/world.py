@@ -661,7 +661,7 @@ NUCLEATION_SCHEME = 2
 
 
 def _compose(overrides: list[str]):
-    """Compose the packaged recipe with ``overrides`` (the CLI's ``+configuration=``)."""
+    """Compose jcm's run configuration with ``overrides``, as its command line does."""
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
     from hydra.core.singleton import Singleton
@@ -674,13 +674,14 @@ def _compose(overrides: list[str]):
             GlobalHydra.instance().clear()
         with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
             return compose(config_name="config",
-                           overrides=[f"+configuration={CONFIGURATION}", *overrides])
+                           overrides=overrides)
     finally:
         Singleton.set_state(saved)
 
 
 def _config_overrides() -> list[str]:
     return [
+        f"+configuration={CONFIGURATION}",
         f"grid.spectral_truncation={TRUNCATION}",
         # The packaged recipe lets the physics choose; its terms ask for
         # semi-Lagrangian transport, which is named here so the world cannot
@@ -1093,6 +1094,20 @@ def build_physics() -> Any:
         model = _build_model(Path(scratch))[0]
         jax.config.update("jax_enable_x64", False)
     return model.physics
+
+
+def physics_of(overrides: list[str]) -> Any:
+    """Return the physics of ``python -m jcm.main`` with these overrides."""
+    from jcm import runners
+
+    cfg = _compose(overrides)
+    runners.apply_constants_overrides(cfg)
+    with _float32():
+        coords = runners.build_coords(cfg)
+        physics = runners.build_physics(cfg, coords)
+        physics.cache_coords(coords)
+        jax.config.update("jax_enable_x64", False)
+    return physics
 
 
 def build(spin_up_steps: int = SPIN_UP_DEFAULT, cache_dir: Path | None = None) -> World:

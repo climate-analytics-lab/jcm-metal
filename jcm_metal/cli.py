@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib.metadata
+import logging
 import os
 import sys
 import time
@@ -102,10 +103,10 @@ def _round(reference, label: str, group: set[str], args,
     is judged by what it changes, with those it needs in use before and after.
     Returns the field that is closest to failing, or ``None`` if one fails.
     """
-    from jcm_metal.parity.check import release_compiled_code
+    from jcm_metal.parity.check import release_memory
     from jcm_metal.parity.compare import Field
 
-    release_compiled_code()
+    release_memory()
     label += " over 12 steps" if window else ""
     start = time.perf_counter()
     try:
@@ -202,11 +203,30 @@ def parameters(args: argparse.Namespace) -> int:
     return 0
 
 
+def _status_of_run(registry, overrides: list[str]) -> int:
+    """Report which processes of a run would use a kernel."""
+    from jcm_metal.parity import world
+
+    logging.disable(logging.WARNING)  # the same reasons, in another form
+    physics = world.physics_of(overrides)
+    selection = registry.select(physics)
+    for term in physics.terms:
+        name = registry.lock_name(term)
+        reason = selection.skipped.get(name) or selection.unfamiliar.get(name)
+        if selection.get(term) is not None:
+            print(f"kernel   {name}")
+        else:
+            print(f"jax      {name}" + (f": {reason}" if reason else ""))
+    return 0 if selection.complete else 1
+
+
 def status(args: argparse.Namespace) -> int:
     """Report which mirrors are current."""
     from jcm_metal.mirrors import load_all
 
     registry = load_all()
+    if args.run_of:
+        return _status_of_run(registry, args.run_of)
     terms = {}
     if args.settings:
         from jcm_metal.parity import world
@@ -260,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
     command = commands.add_parser("status", help="list mirrors jcm has outrun")
     command.add_argument("--settings", action="store_true",
                          help="also compare jcm's default settings (a minute)")
+    command.add_argument("--run", nargs="+", metavar="OVERRIDE", dest="run_of",
+                         help="say instead which processes of this run of jcm.main "
+                              "would use a kernel: +configuration=t63-echam-jam")
     command.set_defaults(run=status)
     args = parser.parse_args(argv)
     return args.run(args)
